@@ -7,6 +7,13 @@
   combinations the game uses a sequence the mod cannot predict; the mod still applied its correction, the jitter
   went outside the pixel, and DLSS drew the lines (mostly visible on the sky). The correction is now used only once
   the sequence has been predicted for 256 frames in a row; otherwise each eye keeps the game's own jitter.
+- **Frame limiter removed** (added in 1.3.5). It waited before every game frame, and in Native stereo two game frames
+  make one headset frame: a limit such as 45 on a 90 Hz headset gave ~22 VR fps with a wait between the left and
+  right eye of a pair, and the stereo view broke. Saved `FpsLimit` values and its hotkeys are ignored.
+- **Right-eye flashes on uneven frame rates.** When a headset frame ended with only one eye rendered (the game
+  repeated an eye), that eye's image was shown to both eyes for one frame: a flash with no depth. The missing eye
+  now shows its own last image instead (the headset turns it to the current head pose). The log line "Native
+  stereo" counts these ("its last image shown N").
 - `RecenterKey` from older config files works again (as the recenter hotkey); the old default F8 is ignored because
   F8 now cycles the VR mode. Recenter is set on the Hotkeys tab (F9 by default).
 

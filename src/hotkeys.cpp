@@ -108,8 +108,6 @@ Hk g_hk[] = {
     { "hotkey_fov_dlss", "Foveated DLSS on / off", "Performance", "none | none", Toggle, "FoveatedDlss", nullptr, "" },
     { "hotkey_render_scale_up", "Render resolution +", "Performance", "none | none", StepUp, "RenderScale", nullptr, "" },
     { "hotkey_render_scale_down", "Render resolution -", "Performance", "none | none", StepDown, "RenderScale", nullptr, "" },
-    { "hotkey_fps_limit_up", "Frame limiter +", "Performance", "none | none", StepUp, "FpsLimit", nullptr, "" },
-    { "hotkey_fps_limit_down", "Frame limiter -", "Performance", "none | none", StepDown, "FpsLimit", nullptr, "" },
     { "hotkey_recon_debug", "Reconstruction: show rebuilt areas", "Performance", "none | none", Toggle, "ReconDebug", nullptr, "" },
 };
 const int kN = (int)(sizeof g_hk / sizeof *g_hk);

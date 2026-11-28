@@ -1882,7 +1882,7 @@ XrCompositionLayerProjectionView g_heldView[2] = {{XR_TYPE_COMPOSITION_LAYER_PRO
                                                   {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
 uint64_t g_nativeFrames = 0;
 std::atomic<int> g_lastPresentEye{-1};
-uint64_t g_eyeMismatch = 0, g_eyeWaits = 0, g_eyeMissing = 0;
+uint64_t g_eyeMismatch = 0, g_eyeWaits = 0, g_eyeMissing = 0, g_eyeFromLast = 0;
 
 // Ends a pending native OpenXR frame without layers (leaving native mode, or the swapchain is about to be recreated
 // between the two eyes: the frame's views would reference the destroyed swapchain).
@@ -1988,7 +1988,9 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
     }
     if (nf.acquired && haveUsed && !haveUsedDone) {
         if (!warp && !labOn && vr::g_config.devCapture) warp::BeginPresent(eye, 0);  // dev dumps in plain Native
-        RecordAndSubmit(bb, nf.idx, (uint32_t)eye, warp ? eye : labOn && eye == 0 ? 0 : -1);
+        // 1.3.7: plain Native keeps each eye's last image (one copy per eye) for a tick where that eye never arrives
+        const bool keepEye = !warp && !labOn && EnsureHeld();
+        RecordAndSubmit(bb, nf.idx, (uint32_t)eye, warp ? eye : labOn && eye == 0 ? 0 : keepEye ? eye : -1);
         XrCompositionLayerProjectionView& pv = nf.views[eye];
         pv.pose.orientation = {used.abs.q[0], used.abs.q[1], used.abs.q[2], used.abs.q[3]};
         pv.pose.position = {used.abs.p[0], used.abs.p[1], used.abs.p[2]};
@@ -1997,6 +1999,10 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
         pv.subImage.imageRect = {{0, 0}, {(int32_t)eyeW, (int32_t)eyeH}};
         pv.subImage.imageArrayIndex = (uint32_t)eye;
         nf.filled |= 1 << eye;
+        if (keepEye) {
+            g_heldView[eye] = pv;
+            g_heldValid[eye] = true;
+        }
         if (warp) {
             const int other = eye ^ 1;
             // The other eye of this tick: rebuilt from this image and depth, plus its own last image (warp.cpp), at
@@ -2052,6 +2058,20 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
         return;
     }
     if (nf.filled != all) ++g_eyeMissing;
+    // 1.3.7 (user Nov 27: right-eye flashes when the frame rate is uneven): a tick that ends with one eye used to show
+    // that eye's image to both eyes (no depth for a frame = a flash). The missing eye now gets its own last image at the
+    // pose it was drawn with; the compositor turns it to the current head pose.
+    if (nf.acquired && !warp && !labOn && (nf.filled == 1 || nf.filled == 2)) {
+        const int m = nf.filled == 1 ? 1 : 0;
+        if (g_heldValid[m]) {
+            RecordAndSubmit(nullptr, nf.idx, (uint32_t)m, -1, m);
+            nf.views[m] = g_heldView[m];
+            nf.views[m].subImage.swapchain = g_xrSwap;
+            nf.views[m].subImage.imageArrayIndex = (uint32_t)m;
+            nf.filled |= 1 << m;
+            ++g_eyeFromLast;
+        }
+    }
 
     // End the OpenXR frame.
     const bool takeShot = g_shotThisFrame || XrShotRequested();
@@ -2119,9 +2139,9 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
         const auto& r = nf.views[1];
         float dx = r.pose.position.x - l.pose.position.x, dy = r.pose.position.y - l.pose.position.y,
               dz = r.pose.position.z - l.pose.position.z;
-        LOG("Native stereo: %llu frames, eyes filled %d, eye order mismatches %llu (waited %llu, one eye only %llu), IPD %.1f mm, FOV %.1f x %.1f deg",
+        LOG("Native stereo: %llu frames, eyes filled %d, eye order mismatches %llu (waited %llu, one eye only %llu, its last image shown %llu), IPD %.1f mm, FOV %.1f x %.1f deg",
             (unsigned long long)g_nativeFrames, nf.filled, (unsigned long long)g_eyeMismatch, (unsigned long long)g_eyeWaits,
-            (unsigned long long)g_eyeMissing,
+            (unsigned long long)g_eyeMissing, (unsigned long long)g_eyeFromLast,
             sqrtf(dx * dx + dy * dy + dz * dz) * 1000.f, (l.fov.angleRight - l.fov.angleLeft) * 57.2958f,
             (l.fov.angleUp - l.fov.angleDown) * 57.2958f);
     }

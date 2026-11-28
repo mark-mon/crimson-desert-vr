@@ -121,10 +121,7 @@ void Register() {
                          "The resolution the game renders each eye at now. HEADSET DEFAULT: back to the headset's recommended size (x1.00)."),
             "VR resolution");
 
-        grp(o.AddInt("View", "FpsLimit", "Frame limiter (fps)", &c.fpsLimit, 0, 240, 5,
-                     "0 = off (the headset paces the game - best). A cap holds an even lower rate when the GPU cannot keep the "
-                     "headset's (steady instead of jittering between two rates; set the headset software's motion smoothing to "
-                     "fill in). Counts game frames: Native stereo needs two per VR frame."), "Performance");
+        // 1.3.7: the 1.3.5 frame limiter is removed (it waited between the two eye frames of a stereo pair: broken stereo)
         grp(o.AddBool("View", "FoveatedDlss", "Foveated DLSS", &c.foveatedDlss,
                       "DLSS only on the centre of each eye; the edges get the game's render image (smoothed by a light TAA). Big "
                       "performance gain, the centre stays as sharp. Needs DLSS on in the game.",

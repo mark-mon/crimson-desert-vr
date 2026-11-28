@@ -148,10 +148,6 @@ static const char* kDefaultConfig =
     "ReconEdgeGuard = 1\n"
     "ReconDebug = 0\n"
     "\n"
-    "# ---- Performance ----\n"
-    "# Frame limiter at the game's Present (fps, 0 = off: the headset paces the game)\n"
-    "FpsLimit = 0\n"
-    "\n"
     "# ---- Panel and screenshots ----\n"
     "MenuOpacity = 0.85\n"
     "# Screenshot (Delete): 0 = left eye, 1 = both eyes side by side (PNG in the CDVR\\screenshots folder)\n"
@@ -300,7 +296,7 @@ void LoadConfig() {
         else if (key == "reconblend") c.reconBlend = std::clamp((float)atof(val.c_str()), 0.f, 3.f);
         else if (key == "reconedgeguard") c.reconEdgeGuard = std::clamp(atoi(val.c_str()), 0, 4);
         else if (key == "recondebug") c.reconDebug = std::clamp(atoi(val.c_str()), 0, 2);
-        else if (key == "fpslimit") c.fpsLimit = std::clamp(atoi(val.c_str()), 0, 360);
+        else if (key == "fpslimit") {}  // 1.3.7: frame limiter removed (broke stereo); saved values ignored
         else if (key == "menuopacity") c.menuOpacity = std::clamp((float)atof(val.c_str()), 0.3f, 1.f);
         else if (key == "screenshotview") c.screenshotView = std::clamp(atoi(val.c_str()), 0, 1);
         else if (key == "loadasiplugins") c.loadAsiPlugins = ParseBool(val);
