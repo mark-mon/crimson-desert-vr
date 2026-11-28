@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.7
+
+- **Fixed: thin dark horizontal lines in the image (seen with DLSS Quality at some resolutions).** Both eyes of a
+  frame get the same DLSS jitter, which needs the game's jitter sequence to be predicted. At some render / output size
+  combinations the game uses a sequence the mod cannot predict; the mod still applied its correction, the jitter
+  went outside the pixel, and DLSS drew the lines (mostly visible on the sky). The correction is now used only once
+  the sequence has been predicted for 256 frames in a row; otherwise each eye keeps the game's own jitter.
+- `RecenterKey` from older config files works again (as the recenter hotkey); the old default F8 is ignored because
+  F8 now cycles the VR mode. Recenter is set on the Hotkeys tab (F9 by default).
+
 ## 1.3.5
 
 - **Stereo reconstruction removed** from the release: VR modes are Native, Mono and Flat (F8 cycles them). A saved

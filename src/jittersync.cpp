@@ -23,7 +23,12 @@ struct Rec { uint32_t fi; float dx, dy; float nx, ny; bool valid; };  // pixels 
 Rec g_ring[kPhases];
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::atomic<int> g_dbg{0};
-std::atomic<long> g_applied{0}, g_hits{0}, g_misses{0}, g_calibs{0}, g_calibFail{0};
+std::atomic<long> g_applied{0}, g_hits{0}, g_misses{0}, g_calibs{0}, g_calibFail{0}, g_unlocked{0}, g_outside{0};
+// 1.3.7: offsets are applied only while the game's jitter sequence is locked (256 frames in a row predicted). Before,
+// a pair that had matched a few frames was used: at render / output ratios where the game's sequence is not one of
+// kPeriods (VDXR user, 2260 x 2344 -> 3816 x 3960, half the calibrations failed) the prediction was wrong, the eyes got
+// jitters up to 0.8 px (outside the pixel) and DLSS drew thin dark horizontal lines on the sky.
+std::atomic<bool> g_locked{false};
 
 // game index = ((serial + k) mod period) + base   (test 077: base 1, period 32 -> indices 1..32)
 std::atomic<int> g_base{0};
@@ -61,6 +66,7 @@ bool ProjOffset(int eye, float* dxNdc, float* dyNdc) {
     const int k = g_k.load();
     const uint32_t w = g_w.load(), h = g_h.load();
     if (k == -100 || !w || !h) return false;
+    if (!g_locked.load()) { if ((++g_unlocked % 3600) == 1) LogStats(); return false; }  // game's own jitter until the sequence is known
     long long fi = g_tokenFi.load();
     if (fi < 0) {  // the token for this frame comes later in the frame
         const long long last = g_lastTokenFi.load();
@@ -114,10 +120,12 @@ bool AdjustJitter(uint32_t fi, float* j) {
         else if (++s_lockedMiss >= 30) { LOG("JitterSync: calibration lost (period %u)", kPeriods[s_lockedP]); s_lockedP = -1; }
         if (s_lockedP >= 0) { bestP = s_lockedP; bestK = s_lockedK; bestB = s_lockedB; best = s_score[bestB][bestP][bestK + 4]; }
     }
+    if (s_lockedP < 0) g_locked = false;
     if (s_lockedP < 0 && best >= 256) {
         s_lockedP = bestP; s_lockedK = bestK; s_lockedB = bestB; s_lockedMiss = 0;
         LOG("JitterSync: calibration locked: game jitter index = ((serial %+d) mod %u) + %d", bestK, kPeriods[bestP], bestB);
     }
+    if (s_lockedP >= 0) g_locked = true;
     ReleaseSRWLockExclusive(&s_cl);
     const int found = bestP >= 0 ? bestK : -100;
     const uint32_t per = bestP >= 0 ? kPeriods[bestP] : 0;
@@ -138,6 +146,7 @@ bool AdjustJitter(uint32_t fi, float* j) {
     r = g_ring[key & (kPhases - 1)];
     ReleaseSRWLockShared(&g_lock);
     if (!r.valid || r.fi != key) { ++g_misses; return false; }
+    if (fabsf(j[0] + r.dx) > 0.5f || fabsf(j[1] + r.dy) > 0.5f) ++g_outside;  // should not happen while locked (logged)
     j[0] += r.dx;
     j[1] += r.dy;
     if ((++g_hits % 3600) == 1) LogStats();
@@ -170,8 +179,9 @@ bool FixClipToPrev(uint32_t fi, float* c2p, float* p2c) {
     return true;
 }
 void LogStats() {
-    LOG("JitterSync: %s, index offset %d period %u, render %ux%u, applied %ld, reported %ld, misses %ld, calibrations %ld / failed %ld",
-        On() ? "on" : "off", g_k.load(), g_period.load(), g_w.load(), g_h.load(), g_applied.load(), g_hits.load(), g_misses.load(), g_calibs.load(),
-        g_calibFail.load());
+    LOG("JitterSync: %s%s, index offset %d period %u, render %ux%u, applied %ld, reported %ld, misses %ld, calibrations %ld / failed %ld, "
+        "not locked %ld (game's own jitter), outside the pixel %ld",
+        On() ? "on" : "off", g_locked.load() ? " (locked)" : " (not locked)", g_k.load(), g_period.load(), g_w.load(), g_h.load(),
+        g_applied.load(), g_hits.load(), g_misses.load(), g_calibs.load(), g_calibFail.load(), g_unlocked.load(), g_outside.load());
 }
 }  // namespace jittersync
