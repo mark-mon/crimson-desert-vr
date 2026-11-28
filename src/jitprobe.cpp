@@ -312,7 +312,8 @@ DWORD WINAPI Poll(LPVOID) {
 void Install() {
     g_base = (uintptr_t)GetModuleHandleW(nullptr);
     // lea rcx,[r8+4E0h]; lea rdx,[rsp+20h]; vmovss xmm1,[r9+90h]; vmovss xmm0,[r9+8Ch]  (function = match - 0x60)
-    auto hits = camhook::FindPattern("49 8D 88 E0 04 00 00 48 8D 54 24 20 C4 C1 7A 10 89 90 00 00 00 C4 C1 7A 10 81 8C 00 00 00");
+    auto hits = camhook::FindPatternAny({"49 8D 88 E0 04 00 00 48 8D 54 24 20 C4 C1 7A 10 89 90 00 00 00 C4 C1 7A 10 81 8C 00 00 00",
+                                         "49 8D 88 ?? ?? 00 00 48 8D 54 24 ?? C4 C1 7A 10 89 ?? ?? 00 00 C4 C1 7A 10 81 ?? ?? 00 00"}, "upscaler constants builder");
     if (hits.size() != 1) { LOG("jitprobe: SL constants builder NOT FOUND (%zu)", hits.size()); return; }
     uintptr_t fn = camhook::FuncStart(hits[0]);
     if (!fn) fn = hits[0] - 0x60;   // build 26776744 layout

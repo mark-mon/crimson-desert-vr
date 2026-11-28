@@ -27,6 +27,8 @@ bool HeadsetEyeTangents(float out[2][4]);          // per eye: tan up, down, lef
 void MaxSwapchainSize(unsigned* w, unsigned* h);
 long SwapchainCreates();                           // OpenXR scene swapchain (re)creations so far
 
-bool CrosshairVisible();  // CDVR head aim: the bow's crosshair is in the HUD centre (HUD layer readback)
+bool CrosshairVisible();
+void SetHudHidden(bool hidden);  // CDVR 1.1: F7 - the HUD panel not shown
+bool HudHidden();  // CDVR head aim: the bow's crosshair is in the HUD centre (HUD layer readback)
 int LastPresentEye();  // CDVR: eye of the image just presented in Native stereo (-1 unknown)
 }  // namespace xr

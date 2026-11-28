@@ -10,6 +10,9 @@
 #include <string>
 
 #include "version.h"
+#include "rawinput_hook.h"
+#include "depthgrab.h"
+#include "fp_presets.h"
 #include "config.h"
 #include "dxgi_hooks.h"
 #include "log.h"
@@ -73,9 +76,11 @@ static DWORD WINAPI InitThread(LPVOID) {
     fovdlss::Install();  // CDVR: foveated DLSS (NGX hooks; does nothing while FoveatedDlss = 0)
     ApplyFoveatedDlss();  // user Nov 25: the config's FoveatedDlss was only applied by the menu (first load ran without it)
     dev_pad::Install();  // XInput import hook (menu blocks the game's pad) + test pad trigger
+    rawinput::Install(); // CDVR 1.1: Raw Input import hook (the VR panel's mouse, first-person zoom)
+    depthgrab::Install();  // CDVR 1.2.1: scene depth for reconstruction without DLSS / FSR (device / list hooks via taa)
     rdoc::Init();        // RenderDoc only when RenderDoc = 1 (development)
     camscan::Init();
-    if (mh == MH_OK || mh == MH_ERROR_ALREADY_INITIALIZED) { camhook::Install(); stereo_render::Install(); qpcprobe::Install(); aim::Install(); letterbox::Install(); }  // main view getter (signature) + test yaw     // dev: cdvr_camscan.trigger -> projection matrices in memory
+    if (mh == MH_OK || mh == MH_ERROR_ALREADY_INITIALIZED) { fppresets::Install(); camhook::Install(); stereo_render::Install(); qpcprobe::Install(); aim::Install(); letterbox::Install(); }  // main view getter (signature) + test yaw     // dev: cdvr_camscan.trigger -> projection matrices in memory
     if (!g_config.vrOutput) {
         LOG("VROutput=0: no OpenXR (capture mode)");
         return 0;

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 
 namespace vr {
@@ -28,7 +29,9 @@ static const char* kDefaultConfig =
     "# Flat   = the game on a virtual screen in front of you\n"
     "# Mono   = head-tracked: the game camera follows the headset and fills your view (same image in both eyes)\n"
     "# Native = full stereo: in gameplay each eye is rendered from its own position (about twice the GPU cost)\n"
-    "# F8 recenters.\n"
+    "# Recon  = stereo reconstruction: ONE view drawn per frame, both eyes rebuilt from it and its depth (full frame\n"
+    "#          rate - about twice the fps of Native; small fringes beside close objects)\n"
+    "# F8 cycles the modes, F9 recenters (Hotkeys tab).\n"
     "VRMode = Native\n"
     "# Head position moves the camera too (1) or rotation only (0)\n"
     "PositionTracking = 1\n"
@@ -59,6 +62,22 @@ static const char* kDefaultConfig =
     "MotionRebuild = Full\n"
     "# Head aim: while the bow is drawn the game aims where you look (1 = on)\n"
     "HeadAim = 1\n"
+    "; the mouse / right stick pitch does not tilt the VR view (the head does)\n"
+    "DecoupledPitch = 1\n"
+    "; first person built in: the game's camera presets get a first-person zoom level in memory (restart to change)\n"
+    "FpBuiltIn = 1\n"
+    "FpBone = face\n"
+    "FpHideHead = 1\n"
+    "; Native: each eye rendered with the headset's own off-centre field of view (smaller, matches the headset)\n"
+    "AsymmetricEyes = 1\n"
+    "; Recon without DLSS / FSR: the scene depth is copied before the game clears it (0 = only DLSS / FSR depth)\n"
+    "ReconSceneDepth = 1\n"
+    "; head steering: the character / weapon / movement turn to where you look (optional)\n"
+    "HeadAimFirstPerson = 0\n"
+    "HeadAimCombat = 0\n"
+    "HeadAimCombatHold = 5\n"
+    "HeadAimCombatPitch = 0\n"
+    "HeadAimDevice = auto\n"
     "# Sharpening (LumaSharpen) of the image in the headset: 0 = off, higher = sharper (never blurs); 0.65 is the\n"
     "# shader's original default, 1 to 1.5 suits DLSS Performance, max 5\n"
     "LumaSharpen = 0\n"
@@ -104,8 +123,48 @@ static const char* kDefaultConfig =
     "MenuOffsetY = -0.05\n"
     "MenuAnchor = World\n"
     "\n"
-    "# Keyboard key to recenter the screen in front of you (hex virtual-key code, 0x77 = F8)\n"
-    "RecenterKey = 0x77\n"
+    "# ---- Camera (VR panel: Camera tab) ----\n"
+    "# Third-person camera position, metres along the game camera's axes (right, up, forward)\n"
+    "CameraOffsetX = 0.00\n"
+    "CameraOffsetY = 0.00\n"
+    "CameraOffsetZ = 0.00\n"
+    "# First person (End): the camera at the character's head (needs the bundled first-person camera presets)\n"
+    "FirstPerson = 0\n"
+    "FpOffsetX = 0.00\n"
+    "FpOffsetY = 0.00\n"
+    "FpEyeForward = 0.35\n"
+    "FpBobFilter = 0.50\n"
+    "FpZoomNotches = 8\n"
+    "FpZoomOutNotches = 3\n"
+    "FpSuspendCutscenes = 1\n"
+    "\n"
+    "# ---- Stereo reconstruction: removed in 1.3.5 (unused) ----\n"
+    "ReconParallax = 1.00\n"
+    "ReconNearLimit = 0.35\n"
+    "ReconGapReach = 96\n"
+    "ReconEyeCover = 0.50\n"
+    "ReconBlend = 2.00\n"
+    "ReconDetail = 0.50\n"
+    "ReconEdgeGuard = 1\n"
+    "ReconDebug = 0\n"
+    "\n"
+    "# ---- Performance ----\n"
+    "# Frame limiter at the game's Present (fps, 0 = off: the headset paces the game)\n"
+    "FpsLimit = 0\n"
+    "\n"
+    "# ---- Panel and screenshots ----\n"
+    "MenuOpacity = 0.85\n"
+    "# Screenshot (Delete): 0 = left eye, 1 = both eyes side by side (PNG in the CDVR\\screenshots folder)\n"
+    "ScreenshotView = 0\n"
+    "\n"
+    "# ---- Hotkeys (VR panel: Hotkeys tab) - <key> | <pad buttons>; \"none\" = unbound ----\n"
+    "hotkey_menu = INSERT | L3+R3\n"
+    "hotkey_recenter = F9 | none\n"
+    "hotkey_screenshot = DELETE | none\n"
+    "hotkey_flat = F6 | none\n"
+    "hotkey_hud = F7 | none\n"
+    "hotkey_first_person = END | none\n"
+    "hotkey_vr_mode = F8 | none\n"
     "\n"
     "# ---- Game patches (1 = on, 0 = off) ----\n"
     "# Remove the 30 fps cap in real-time cutscenes and photo mode\n"
@@ -186,10 +245,10 @@ void ApplyFoveatedDlss() {
 
 void LoadConfig() {
     std::wstring path = g_gameDir + L"\\cdvr_config.txt";
-    std::ifstream in(path);
+    std::ifstream in{std::filesystem::path(path)};
     if (!in) {
         LOG("config.txt not found, writing defaults");
-        std::ofstream out(path);
+        std::ofstream out{std::filesystem::path(path)};
         if (out) out << kDefaultConfig;
         ApplyDlssGhostingFix();  // the five per-eye fixes follow DlssGhostingFix (default off)
         return;
@@ -216,7 +275,34 @@ void LoadConfig() {
         else if (key == "screendistance") c.screenDistance = std::clamp((float)atof(val.c_str()), 0.3f, 50.0f);
         else if (key == "screenwidth") c.screenWidth = std::clamp((float)atof(val.c_str()), 0.2f, 100.0f);
         else if (key == "screenverticaloffset") c.screenVerticalOffset = (float)atof(val.c_str());
-        else if (key == "recenterkey") c.recenterKey = (int)strtol(val.c_str(), nullptr, 0);
+        else if (key == "recenterkey") {   // recenter is on the Hotkeys tab (hotkey_recenter); an old custom RecenterKey
+            const int k = (int)strtol(val.c_str(), nullptr, 0);   // still works next to it. 0x77 (F8, the 1.0 default) is
+            c.recenterKey = k == 0x77 ? 0 : k;                      // ignored: F8 cycles the VR mode now.
+        }
+        else if (key.rfind("hotkey_", 0) == 0) c.hotkeys.emplace_back(key, val);
+        else if (key == "cameraoffsetx") c.camOffsetX = std::clamp((float)atof(val.c_str()), -10.f, 10.f);
+        else if (key == "cameraoffsety") c.camOffsetY = std::clamp((float)atof(val.c_str()), -10.f, 10.f);
+        else if (key == "cameraoffsetz") c.camOffsetZ = std::clamp((float)atof(val.c_str()), -20.f, 20.f);
+        else if (key == "offsetstepcm") c.offsetStepCm = std::clamp((float)atof(val.c_str()), 1.f, 50.f);
+        else if (key == "firstperson") c.firstPerson = false;   // 1.3.5: never on at start (only the hotkey / VR panel turn it on)
+        else if (key == "fpoffsetx") c.fpOffsetX = std::clamp((float)atof(val.c_str()), -1.f, 1.f);
+        else if (key == "fpoffsety") c.fpOffsetY = std::clamp((float)atof(val.c_str()), -1.f, 1.f);
+        else if (key == "fpeyeforward") c.fpOffsetZ = std::clamp((float)atof(val.c_str()), -1.f, 1.f);
+        else if (key == "fpbobfilter") c.fpBobFilter = std::clamp((float)atof(val.c_str()), 0.f, 1.f);
+        else if (key == "fpzoomnotches") c.fpZoomNotches = std::clamp(atoi(val.c_str()), 1, 30);
+        else if (key == "fpzoomoutnotches") c.fpZoomOutNotches = std::clamp(atoi(val.c_str()), 0, 30);
+        else if (key == "fpsuspendcutscenes") c.fpSuspendCutscenes = ParseBool(val);
+        else if (key == "reconparallax") c.reconParallax = std::clamp((float)atof(val.c_str()), 0.f, 2.f);
+        else if (key == "reconnearlimit") c.reconNearLimit = std::clamp((float)atof(val.c_str()), 0.f, 2.f);
+        else if (key == "recongapreach") c.reconGapReach = std::clamp(atoi(val.c_str()), 8, 256);
+        else if (key == "reconeyecover") c.reconEyeCover = std::clamp((float)atof(val.c_str()), 0.f, 1.f);
+        else if (key == "recondetail") c.reconDetail = std::clamp((float)atof(val.c_str()), 0.f, 1.f);
+        else if (key == "reconblend") c.reconBlend = std::clamp((float)atof(val.c_str()), 0.f, 3.f);
+        else if (key == "reconedgeguard") c.reconEdgeGuard = std::clamp(atoi(val.c_str()), 0, 4);
+        else if (key == "recondebug") c.reconDebug = std::clamp(atoi(val.c_str()), 0, 2);
+        else if (key == "fpslimit") c.fpsLimit = std::clamp(atoi(val.c_str()), 0, 360);
+        else if (key == "menuopacity") c.menuOpacity = std::clamp((float)atof(val.c_str()), 0.3f, 1.f);
+        else if (key == "screenshotview") c.screenshotView = std::clamp(atoi(val.c_str()), 0, 1);
         else if (key == "loadasiplugins") c.loadAsiPlugins = ParseBool(val);
         else if (key == "uncapcutscenefps") c.uncapCutsceneFps = ParseBool(val);
         else if (key == "disabledepthoffield") c.disableDepthOfField = ParseBool(val);
@@ -272,6 +358,19 @@ void LoadConfig() {
         else if (key == "headaimsignx") c.headAimSignX = atof(val.c_str()) < 0 ? -1.f : 1.f;
         else if (key == "headaimsigny") c.headAimSignY = atof(val.c_str()) < 0 ? -1.f : 1.f;
         else if (key == "headaimprecision") {}  // removed (user Nov 26): the precision aim helper is gone, old lines ignored
+        else if (key == "reconscenedepth") c.reconSceneDepth = ParseBool(val);
+        else if (key == "asymmetriceyes") c.asymmetricEyes = ParseBool(val);
+        else if (key == "fpbuiltin") c.fpBuiltIn = ParseBool(val);
+        else if (key == "fpbone") { std::string m = Lower(val); c.fpBone = (m == "head" || m == "1") ? 1 : 0; }
+        else if (key == "fphidehead") c.fpHideHead = ParseBool(val);
+        else if (key == "decoupledpitch") c.decoupledPitch = ParseBool(val);
+        else if (key == "headaimfirstperson") c.headAimFirstPerson = ParseBool(val);
+        else if (key == "headaimcombat") c.headAimCombat = ParseBool(val);
+        else if (key == "headaimcombathold") c.headAimCombatHold = std::clamp((float)atof(val.c_str()), 0.5f, 30.f);
+        else if (key == "headaimcombatpitch") c.headAimCombatPitch = ParseBool(val);
+        else if (key == "headaimdevice") { std::string m = Lower(val); c.headAimDevice = (m == "pad" || m == "1") ? 1 : (m == "mouse" || m == "2") ? 2 : 0; }
+        else if (key == "headaimmousedegpercount") c.headAimMouseDegPerCount = std::clamp((float)atof(val.c_str()), 0.001f, 1.f);
+        else if (key == "headaimsteerrate") c.headAimSteerRate = std::clamp((float)atof(val.c_str()), 0.05f, 0.9f);
         else if (key == "headaimfovdrop") c.headAimFovDrop = (float)atof(val.c_str());
         else if (key == "dlssquality") {}  // user Nov 25: removed (the game's DLSS setting is used); old files ignored
         else if (key == "dlsspreset") {
@@ -297,6 +396,7 @@ void LoadConfig() {
             if (m == "flat" || m == "0") c.vrMode = 0;
             else if (m == "mono" || m == "1") c.vrMode = 1;
             else if (m == "native" || m == "2") c.vrMode = 2;
+            else if (m == "recon" || m == "reconstruction" || m == "4") { c.vrMode = 2; LOG("config.txt:%d: VRMode Recon was removed; using Native", lineNo); }
             else if (m == "devalteye") c.vrMode = 3;  // dev only: alternate eye crashes the game when switched to (user Nov 26)
             else if (m == "devwarp" || m == "alteye" || m == "aer") { c.vrMode = 2; LOG("config.txt:%d: VRMode AltEye was removed (crashed the game); using Native", lineNo); }  // CDVR: alternate eye per frame  // frame warp: development only (ghosts moving characters, Nov 10)
             else if (m == "warp" || m == "3") { c.vrMode = 2; LOG("config.txt:%d: VRMode Warp is not available in this release; using Native", lineNo); }
@@ -359,7 +459,7 @@ void LoadConfig() {
         "LoadAsiPlugins=%d ChainLoad=%zu VerboseLog=%d",
         g_config.enabled, g_config.screenDistance, g_config.screenWidth, g_config.screenVerticalOffset,
         g_config.recenterKey, g_config.loadAsiPlugins, g_config.chainLoad.size(), g_config.verboseLog);
-    static const char* kModes[] = {"Flat", "Mono", "Native", "AltEye"};
+    static const char* kModes[] = {"Flat", "Mono", "Native", "AltEye", "Recon"};
     LOG("Config: VROutput=%d VRMode=%s PositionTracking=%d WorldScale=%.2f PoseLatencyFrames=%d FovScale=%.2f",
         g_config.vrOutput, kModes[g_config.vrMode], g_config.positionTracking, g_config.worldScale, g_config.poseLatencyFrames,
         g_config.fovScale);

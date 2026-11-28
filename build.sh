@@ -58,6 +58,6 @@ done
 "$LLVM/bin/lld-link" /nologo /dll /machine:x64 /vfsoverlay:"$VFS" /def:src/exports.def /out:"$OUT/dxgi.dll" \
   /pdb:"$OUT/dxgi.pdb" /debug /opt:ref /opt:icf \
   /libpath:"$TOOLCHAIN/lib/x64" /libpath:"$TOOLCHAIN/Lib/$SDK/um/x64" /libpath:"$TOOLCHAIN/Lib/$SDK/ucrt/x64" \
-  "${OBJS[@]}" kernel32.lib user32.lib d3d12.lib d3dcompiler.lib
+  "${OBJS[@]}" kernel32.lib user32.lib d3d12.lib d3dcompiler.lib ole32.lib windowscodecs.lib
 
 cp third_party/openxr/bin/openxr_loader.dll "$OUT/"; echo "Built $OUT/dxgi.dll"

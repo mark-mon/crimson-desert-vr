@@ -6,7 +6,9 @@
 // Found by signature (no fixed offsets): the getter's prologue, else its call site in the per-frame function.
 // Stage 2 test: cdvr_camyaw.trigger (degrees) rotates the returned view matrix by that yaw - does the picture turn?
 #include "camhook.h"
+#include "recon_view.h"
 #include "jitprobe.h"
+#include "compat.h"
 #include "jittersync.h"
 
 #include <windows.h>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <string>
 #include "aim.h"
+#include "fp.h"
 #include <vector>
 
 #include "MinHook.h"
@@ -439,7 +442,19 @@ bool IsOurs(const float* q, const float* p) {
 // from cameras up to several degrees / centimetres apart (extra or negative baseline). The right-eye frame now gets
 // the left frame's camera state (+0x20..+0x48: position, sector, orientation, FOV) for the CameraApply call; the
 // controller's own state is restored afterwards, so its motion shows up on the next left frame.
-constexpr size_t kCamOff = 0x20, kCamLen = 0x28;
+// CDVR 1.1 (version-agnostic): the controller state's offsets come from the matched code (vmovups xmm0,[rdi+Q] ...
+// lea rdx,[rdi+P]): position P (sector P + 0x0C), orientation Q, FOV Q + 0x14. Build 26776744: P 0x20, Q 0x30.
+size_t g_oPos = 0x20, g_oQ = 0x30;
+constexpr size_t kCamLen = 0x28;
+#define kCamOff g_oPos
+std::atomic<bool> g_layoutBad{false};
+std::atomic<float> g_ngYaw{0}, g_ngPitch{0};
+std::atomic<ULONGLONG> g_ngAt{0};
+// the drawn main view (reconstruction source)
+std::atomic<float> g_mvTan[4];
+std::atomic<float> g_mvNear{0};
+std::atomic<ULONGLONG> g_mvAt{0};
+std::atomic<long> g_layoutGood{0}, g_layoutBadN{0};
 uint8_t g_leftCam[kCamLen];
 ULONGLONG g_leftCamAt = 0;
 std::atomic<long> g_syncHeld{0}, g_syncMissed{0};
@@ -459,7 +474,21 @@ bool CamSyncWanted() { const int d = g_camSyncDev.load(); return d >= 0 ? d == 1
 void Hk_CamApplyInner(void* ctrl, uint8_t* state, uint8_t a, uint8_t b);
 void __fastcall Hk_CamApply(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
     g_nodeCalls.fetch_add(1, std::memory_order_relaxed);
-    if (!state) return o_CamApply(ctrl, state, a, b);
+    if (!state || g_layoutBad.load(std::memory_order_relaxed)) return o_CamApply(ctrl, state, a, b);
+    {   // layout check: a unit quaternion and a finite position, else this call passes unmodified
+        float q[4], p[3];
+        memcpy(q, state + g_oQ, 16);
+        memcpy(p, state + g_oPos, 12);
+        const float n = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        const bool ok = n > 0.98f && n < 1.02f && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
+                        fabsf(p[0]) < 1e7f && fabsf(p[1]) < 1e7f && fabsf(p[2]) < 1e7f;
+        if (ok) g_layoutGood.fetch_add(1, std::memory_order_relaxed);
+        else if (g_layoutBadN.fetch_add(1, std::memory_order_relaxed) == 200 && g_layoutGood.load() < 20) {
+            g_layoutBad = true;
+            compat::LayoutProblem("camera apply (head in the game camera)");
+        }
+        if (!ok) return o_CamApply(ctrl, state, a, b);
+    }
     const int pass = stereo_render::SyncPass();
     if (pass == 0) {
         memcpy(g_leftCam, state + kCamOff, kCamLen);
@@ -467,8 +496,8 @@ void __fastcall Hk_CamApply(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
     } else if (pass == 1 && g_leftCamAt && GetTickCount64() - g_leftCamAt < 200) {
         // how far the controller moved since the left frame (orientation angle), logged as a statistic
         float ql[4], qr[4];
-        memcpy(ql, g_leftCam + 0x10, 16);
-        memcpy(qr, state + 0x30, 16);
+        memcpy(ql, g_leftCam + (g_oQ - g_oPos), 16);
+        memcpy(qr, state + g_oQ, 16);
         const double dot = std::fabs((double)ql[0] * qr[0] + (double)ql[1] * qr[1] + (double)ql[2] * qr[2] + (double)ql[3] * qr[3]);
         const double deg = 2.0 * std::acos(std::min(1.0, dot)) * 57.29578;
         g_syncDiffDeg += deg;
@@ -505,7 +534,7 @@ float g_cullFovLast = -1.f;
 void Hk_CamApplyCore(void* ctrl, uint8_t* state, uint8_t a, uint8_t b);
 void Hk_CamApplyInner(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
     float f44;
-    memcpy(&f44, state + 0x44, 4);
+    memcpy(&f44, state + g_oQ + 0x14, 4);
     const float dev = g_cullFovDev.load(std::memory_order_relaxed);
     float want = dev >= 0.f ? dev : vr::g_config.cullingFov;   // degrees, vertical; 0 = the game's, < 0 = headset
     if (want < 0.f) {   // headset: the widest half-angle of both eyes (the node is square, as the render), + 10 deg
@@ -525,9 +554,9 @@ void Hk_CamApplyInner(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
     if (want > 0.f && f44 > 0.f) {
         const float w = f44 < 3.2f ? want * 0.01745329f : want;   // the value may be radians
         if (w > f44) {
-            memcpy(state + 0x44, &w, 4);
+            memcpy(state + g_oQ + 0x14, &w, 4);
             Hk_CamApplyCore(ctrl, state, a, b);
-            memcpy(state + 0x44, &f44, 4);
+            memcpy(state + g_oQ + 0x14, &f44, 4);
             return;
         }
     }
@@ -536,19 +565,60 @@ void Hk_CamApplyInner(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
 
 void Hk_CamApplyCore(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
     float pos[3], q[4];
-    memcpy(pos, state + 0x20, 12);
-    memcpy(q, state + 0x30, 16);
+    memcpy(pos, state + g_oPos, 12);
+    memcpy(q, state + g_oQ, 16);
     if (IsOurs(q, pos)) {  // our head-turned value came back: the controller's own camera is the saved original
         memcpy(q, g_keep.origQ, 16);
         memcpy(pos, g_keep.origP, 12);
-        memcpy(state + 0x20, pos, 12);
-        memcpy(state + 0x30, q, 16);
+        memcpy(state + g_oPos, pos, 12);
+        memcpy(state + g_oQ, q, 16);
         g_keepSwaps.fetch_add(1, std::memory_order_relaxed);
     } else if (g_keep.have) {
         g_keepFresh.fetch_add(1, std::memory_order_relaxed);
     }
+    // CDVR 1.1: camera offsets (third person / first-person eye) and the first-person bob filter, on the gameplay node
+    float adj[3] = {0, 0, 0};
+    if (vr::g_config.vrOutput && vr::g_config.vrMode >= 1) {
+        int16_t sec[2];
+        memcpy(sec, state + g_oPos + 0x0C, 4);
+        fp::NodeAdjust(pos, q, sec, stereo_render::SyncPass(), adj);
+    }
+    const bool haveAdj = adj[0] != 0.f || adj[1] != 0.f || adj[2] != 0.f;
+    const float pos0[3] = {pos[0], pos[1], pos[2]};
+    if (haveAdj) for (int i = 0; i < 3; ++i) pos[i] += adj[i];
     const vrs::HeadSample h = vrs::LatestHead();
-    if (!NodeWanted() || !h.valid) { g_keep.have = false; return o_CamApply(ctrl, state, a, b); }
+    float qGame[4];
+    memcpy(qGame, q, 16);
+    if (!NodeWanted() || !h.valid) {
+        g_keep.have = false;
+        if (!haveAdj) return o_CamApply(ctrl, state, a, b);
+        memcpy(state + g_oPos, pos, 12);
+        o_CamApply(ctrl, state, a, b);
+        memcpy(state + g_oPos, pos0, 12);
+        return;
+    }
+    // CDVR 1.1: the game's own camera (before the head) for head steering (aim.cpp) - left / mono pass only
+    if (stereo_render::SyncPass() != 1) {
+        const float z[3] = {0, 0, 1};
+        float fw[3];
+        vrs::QuatRotate(q, z, fw);
+        g_ngYaw = atan2f(fw[0], fw[2]) * 57.29578f;
+        g_ngPitch = asinf(fw[1] < -1 ? -1 : fw[1] > 1 ? 1 : fw[1]) * 57.29578f;
+        g_ngAt = GetTickCount64();
+    }
+    // head steering turned the game camera: the node gets the reference (q * D) so the view stays on the head
+    {
+        const float z[3] = {0, 0, 1};
+        float fw[3], ry = 0, rp = 0;
+        vrs::QuatRotate(q, z, fw);
+        const float gy = atan2f(fw[0], fw[2]) * 57.29578f, gp = asinf(fw[1] < -1 ? -1 : fw[1] > 1 ? 1 : fw[1]) * 57.29578f;
+        if (aim::NodeReference(gy, gp, &ry, &rp)) {
+            // q = Yaw(ry) * Pitch(rp): yaw about +y (right positive), pitch up = rotation about -x (aim.cpp's Cam)
+            const float hy = ry * 0.5f * 0.01745329f, hp = rp * 0.5f * 0.01745329f;
+            const float qy[4] = {0, sinf(hy), 0, cosf(hy)}, qp[4] = {-sinf(hp), 0, 0, cosf(hp)};
+            vrs::QuatMul(qy, qp, q);
+        }
+    }
     // head rotation in the game camera's axes: S = diag(1, 1, -1) conjugation of the OpenXR quaternion
     float qh[4] = {-h.rel.q[0], -h.rel.q[1], h.rel.q[2], h.rel.q[3]};
     const float ty = g_nodeTestYaw.load(), tp = g_nodeTestPitch.load();
@@ -575,21 +645,21 @@ void Hk_CamApplyCore(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
         if (g_eyeNodeN.fetch_add(1) == 0)
             LOG("camhook: eye offset put into the camera node (eye %d: %.3f %.3f %.3f m)", pass, we[0], we[1], we[2]);
     }
-    memcpy(state + 0x20, pn, 12);
-    memcpy(state + 0x30, qn, 16);
+    memcpy(state + g_oPos, pn, 12);
+    memcpy(state + g_oQ, qn, 16);
     memcpy(g_nodePos, pn, 12);
     memcpy(g_nodeQ, qn, 16);
-    memcpy(g_nodeSec, state + 0x2C, 4);
+    memcpy(g_nodeSec, state + g_oPos + 0x0C, 4);
     o_CamApply(ctrl, state, a, b);
     if (vr::g_config.headInCameraKeep) {
-        memcpy(g_keep.origQ, q, 16);
-        memcpy(g_keep.origP, pos, 12);
+        memcpy(g_keep.origQ, qGame, 16);
+        memcpy(g_keep.origP, pos0, 12);
         memcpy(g_keep.wrQ, qn, 16);
         memcpy(g_keep.wrP, pn, 12);
         g_keep.have = true;
     } else {
-        memcpy(state + 0x20, pos, 12);
-        memcpy(state + 0x30, q, 16);
+        memcpy(state + g_oPos, pos0, 12);
+        memcpy(state + g_oQ, qGame, 16);
         g_keep.have = false;
     }
     g_nodeHead = h;
@@ -599,8 +669,20 @@ void Hk_CamApplyCore(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
 
 void InstallCamApply() {
     // vmovups xmm0,[rdi+30h]; vmovups [rbp+x],xmm0; mov r14,[rbx+88h]; lea rcx,[rdi+10h]; lea rdx,[rdi+20h]; call
-    auto hits = FindAll("C5 F8 10 47 30 C5 F8 11 45 ?? 4C 8B B3 88 00 00 00 48 8D 4F 10 48 8D 57 20 E8");
+    auto hits = FindPatternAny({"C5 F8 10 47 30 C5 F8 11 45 ?? 4C 8B B3 88 00 00 00 48 8D 4F 10 48 8D 57 20 E8",
+                                "C5 F8 10 47 30 C5 F8 11 45 ?? 4C 8B B3 ?? ?? ?? ?? 48 8D 4F 10 48 8D 57 20 E8",
+                                "C5 F8 10 ?? 30 C5 F8 11 ?? ?? 4C 8B ?? ?? ?? ?? ?? 48 8D ?? 10 48 8D ?? 20 E8"}, "camera apply (head in the game camera)");
     const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (hits.size() == 1) {
+        uint8_t m[26] = {};
+        SIZE_T g0 = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (void*)hits[0], m, sizeof(m), &g0) && m[0] == 0xC5 && m[21] == 0x48 && m[22] == 0x8D) {
+            g_oQ = m[4];
+            g_oPos = m[24];
+            if (g_oQ != 0x30 || g_oPos != 0x20) LOG("camhook: camera state layout changed (position +0x%zX, orientation +0x%zX) - using the new offsets", g_oPos, g_oQ);
+            if (g_oQ < g_oPos + 0x0C || g_oQ - g_oPos > 0x18) { compat::LayoutProblem("camera apply (head in the game camera)"); return; }
+        }
+    }
     if (hits.size() != 1) {
         LOG("camhook: camera apply NOT FOUND (%zu matches) - head stays render-only (HeadInCamera off)", hits.size());
         return;
@@ -677,16 +759,48 @@ void ApplyHead(float* v, float* p, int eye) {
         for (int j = 0; j < 3; ++j) r[j] = a[0] * Mg[0][j] + a[1] * Mg[1][j] + a[2] * Mg[2][j];
     }
     for (int j = 0; j < 3; ++j) v[12 + j] -= t[0] * Mg[0][j] + t[1] * Mg[1][j] + t[2] * Mg[2][j];
+    // CDVR 1.1: reconstruction draws a little more than the headset shows (ReconCover) so both rebuilt eyes have picture
+    // to their outer edges (each eye sits half an eye distance off the drawn centre)
+    // CDVR 1.3.2: the eye-size view of GOTGVR 0.6.97 (recon_view.h) instead of the wide symmetric view + margin (too wide:
+    // 4616 pixels instead of ~3930 at the headset's density)
     const float s = vr::g_config.fovScale;
     float tanV = (h.tanUp > h.tanDown ? h.tanUp : h.tanDown) * s;
     float tanH = (h.tanLeft > h.tanRight ? h.tanLeft : h.tanRight) * s;
+    if (eye < 0 && stereo_render::ReconActive()) {
+        float rhx = 0, rhy = 0;
+        if (reconview::EyeSizeView(h.eyeTan, vr::g_config.reconEyeCover, &rhx, &rhy)) { tanH = rhx * s; tanV = rhy * s; }
+    }
     if (eye >= 0) {
         tanV = (h.eyeTan[eye][0] > h.eyeTan[eye][1] ? h.eyeTan[eye][0] : h.eyeTan[eye][1]) * s;
         tanH = (h.eyeTan[eye][2] > h.eyeTan[eye][3] ? h.eyeTan[eye][2] : h.eyeTan[eye][3]) * s;
     }
+    // CDVR 1.3.1: Native draws each eye with the headset's own (asymmetric) frustum - the eye's outer side is wider than
+    // its nose side (Pimax Dream Air: 1.605 / 0.918). 1.3.0 drew a symmetric frustum as wide as the outer side on both
+    // sides: about 27 % more width than the headset shows (4352 instead of 3420 pixels). Off-centre projection:
+    // ndc x = x/z * 2/(L+R) + (L-R)/(L+R), ndc y = y/z * 2/(U+D) + (D-U)/(U+D).
+    float aL = 0, aR = 0, aU = 0, aD = 0;
+    const bool asym = eye >= 0 && vr::g_config.asymmetricEyes;
+    if (asym) {
+        aU = h.eyeTan[eye][0] * s; aD = h.eyeTan[eye][1] * s; aL = h.eyeTan[eye][2] * s; aR = h.eyeTan[eye][3] * s;
+        if (aL + aR < 0.1f || aU + aD < 0.1f) aL = aR = aU = aD = 0;
+    }
     if (!g_noProj.load(std::memory_order_relaxed)) {
-        p[0] = 1.f / tanH;
-        p[5] = 1.f / tanV;
+        if (aL > 0.f) {
+            p[0] = 2.f / (aL + aR);
+            p[5] = 2.f / (aU + aD);
+            p[8] += (aL - aR) / (aL + aR);
+            p[9] += (aD - aU) / (aU + aD);
+        } else {
+            p[0] = 1.f / tanH;
+            p[5] = 1.f / tanV;
+        }
+    }
+    if (eye < 0) {   // CDVR 1.1: the drawn centre view (reconstruction rebuilds both eyes from it)
+        const float tx = p[0] > 1e-4f ? 1.f / p[0] : tanH, ty = p[5] > 1e-4f ? 1.f / p[5] : tanV;
+        g_mvTan[0] = -tx; g_mvTan[1] = tx; g_mvTan[2] = ty; g_mvTan[3] = -ty;
+        const float nz = p[14] > 1e-4f && p[14] < 50.f ? p[14] : p[11] > 1e-4f && p[11] < 50.f ? p[11] : 0.f;  // reversed-Z infinite: near
+        g_mvNear = nz;
+        g_mvAt = GetTickCount64();
     }
     // CDVR dev (jitter research): extra projection offset on the right eye, NDC units (config JitterTestNdc x / y)
     if (eye == 1) { p[8] += vr::g_config.jitterTestNdc[0]; p[9] += vr::g_config.jitterTestNdc[1]; }
@@ -700,6 +814,7 @@ void ApplyHead(float* v, float* p, int eye) {
     u.eye = eye;
     u.tanHalfV = tanV;
     u.tanHalfH = tanH;
+    if (aL > 0.f) u.tanL = aL, u.tanR = aR, u.tanU = aU, u.tanD = aD;
     u.presentTag = vrs::PresentCount();
     vrs::RecordUsed(u);
     const long n = g_hmdApplied.fetch_add(1);
@@ -803,7 +918,10 @@ DWORD WINAPI Thread(LPVOID) {
     for (int attempt = 0; attempt < 60 && !g_target; ++attempt) {
         Sleep(attempt ? 1000 : 3000);
         auto fn = FindAll(kFn);
+        if (fn.size() != 1) fn = FindAll("48 8B C4 4C 89 40 18 48 89 50 10 48 89 48 08 55 53 57 41 56 48 8D A8 ?? ?? ?? ?? 48 81 EC ?? ?? ?? ?? "
+                                         "4C 8B F2 49 8B D9 8B 91 ?? ?? 00 00 49 8B F8 89 54 24 ?? 85 D2 0F 84");  // view-count offset wildcarded
         if (fn.size() == 1) {
+            compat::Note("view getter", true, 0);
             g_target = fn[0];
             LOG("camhook: view getter found by prologue signature at exe+0x%llX", (unsigned long long)(g_target - (uintptr_t)GetModuleHandleW(nullptr)));
             break;
@@ -822,13 +940,13 @@ DWORD WINAPI Thread(LPVOID) {
         }
         if (attempt == 0) LOG("camhook: signatures not found yet (prologue %zu matches, call site %zu) - retrying", fn.size(), site.size());
     }
-    if (!g_target) { LOG("camhook: view getter NOT FOUND - unsupported game version, head tracking off"); return 0; }
+    if (!g_target) { compat::Note("view getter", false, 0); LOG("camhook: view getter NOT FOUND - unsupported game version, head tracking off"); return 0; }
     {
         // The view the scene renders with: SceneView::updateCamera (exe+0x3C4B220 in build 26776744) calls the getter
         // with its own two identity matrices and hands them to the scene (vtable +0x270). Found in test 017 by
         // flashing each caller: only this one turns the picture. (The per-frame call at kSite feeds other systems.)
         const char* kRender = "C5 F8 11 4D C0 C5 F8 11 45 D0 E8 ?? ?? ?? ?? 40 38 3D ?? ?? ?? ?? 74 24";
-        auto site = FindAll(kRender);
+        auto site = FindPatternAny({kRender, "C5 F8 11 4D ?? C5 F8 11 45 ?? E8 ?? ?? ?? ?? 40 38 3D ?? ?? ?? ?? 74 ??"}, "render view call");
         int32_t rel = 0;
         SIZE_T got = 0;
         const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
@@ -840,7 +958,8 @@ DWORD WINAPI Thread(LPVOID) {
             LOG("camhook: render view call site NOT FOUND (%zu matches) - head tracking off", site.size());
         }
         // camera position call in the same function: lea rdx,[rsp+70h] ... call CamPos ; mov eax,[rbp-6Ch]
-        auto ps = FindAll("48 8D 54 24 70 48 85 C0 48 8D 48 D8 48 0F 44 CF E8 ?? ?? ?? ?? 8B 45 94");
+        auto ps = FindPatternAny({"48 8D 54 24 70 48 85 C0 48 8D 48 D8 48 0F 44 CF E8 ?? ?? ?? ?? 8B 45 94",
+                                  "48 8D 54 24 ?? 48 85 C0 48 8D 48 ?? 48 0F 44 CF E8 ?? ?? ?? ?? 8B 45 ??"}, "camera position call");
         int32_t prel = 0;
         if (ps.size() == 1 && ReadProcessMemory(GetCurrentProcess(), (void*)(ps[0] + 17), &prel, 4, &got)) {
             g_posRet = ps[0] + 21;
@@ -951,6 +1070,18 @@ DWORD WINAPI Thread(LPVOID) {
 }  // namespace
 
 float GameFovY() { return g_gFovY.load(std::memory_order_relaxed); }
+bool NodeGameCamera(float* yawDeg, float* pitchDeg) {
+    if (GetTickCount64() - g_ngAt.load() > 500) return false;
+    *yawDeg = g_ngYaw.load();
+    *pitchDeg = g_ngPitch.load();
+    return true;
+}
+bool MainViewCamera(float tan[4], float* nearZ) {
+    if (GetTickCount64() - g_mvAt.load() > 1000 || g_mvNear.load() <= 0.f) return false;
+    for (int i = 0; i < 4; ++i) tan[i] = g_mvTan[i].load();
+    *nearZ = g_mvNear.load();
+    return true;
+}
 bool HeadInCameraActive() { return NodeWanted() && g_nodeApplied.load() > 0; }
 bool ScriptedCamera() { return NodeWanted() && g_nodeApplied.load() > 0 && !g_nodeRendered.load(); }
 void ScriptFixDev(int on) { g_scriptFixDev = on; LOG("ScriptedEyeFix: dev %d", on); }
@@ -993,6 +1124,24 @@ bool GameCamera(float* yawDeg, float* pitchDeg, float* fovYDeg, uint64_t* serial
 }
 
 std::vector<uintptr_t> FindPattern(const char* pattern) { return FindAll(pattern); }
+// CDVR 1.1 (version-agnostic): the exact signature first, then looser variants (struct offsets, stack-frame sizes and
+// branch distances wildcarded - what game updates usually change). A variant counts only when it matches exactly once.
+std::vector<uintptr_t> FindPatternAny(std::initializer_list<const char*> patterns, const char* what) {
+    int i = 0;
+    size_t first = 0;
+    for (const char* p : patterns) {
+        auto h = FindAll(p);
+        if (i == 0) first = h.size();
+        if (h.size() == 1) {
+            if (i > 0 && what) LOG("compat: %s found by fallback signature %d (exact one: %zu matches) - game update handled", what, i, first);
+            compat::Note(what, true, i);
+            return h;
+        }
+        ++i;
+    }
+    compat::Note(what, false, 0);
+    return {};
+}
 uintptr_t FuncStart(uintptr_t addr) { return FunctionStart(addr); }
 long long FlashPresent() { return g_flashPresent.load(); }
 int FlashStride() { return g_flashStride; }

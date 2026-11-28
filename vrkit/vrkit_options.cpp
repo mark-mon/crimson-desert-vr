@@ -38,14 +38,51 @@ Option& Options::AddAction(const char* page, const char* label, std::function<vo
     Option o; o.page = page; o.label = label; o.help = help; o.type = OptType::Action; o.onChange = run; return Add(o);
 }
 
+Option& Options::AddButtons(const char* page, const char* label, std::function<std::string()> text, std::vector<std::string> labels,
+                            std::vector<std::function<void()>> runs, const char* help) {
+    Option o; o.page = page; o.label = label; o.help = help; o.type = OptType::Buttons; o.text = text;
+    o.buttonLabels = labels; o.buttonRuns = runs; return Add(o);
+}
+Option& Options::AddHotkey(const char* page, const char* key, const char* label, std::string* v, const char* help, std::function<void()> cb) {
+    Option o; o.page = page; o.key = key; o.label = label; o.help = help; o.type = OptType::Hotkey; o.s = v; o.onChange = cb; return Add(o);
+}
+void Options::SetValueText(Option& o, const std::string& v) {
+    if (!o.s || *o.s == v) return;
+    *o.s = v; Changed(o);
+}
+
+void Options::SetNumber(Option& o, float v) {
+    v = (std::max)(o.minV, (std::min)(o.maxV, v));
+    if (o.type == OptType::Int && o.i) {
+        int st = (std::max)(1, (int)o.step), base = (int)o.minV;
+        int iv = base + (int)roundf((v - base) / st) * st; iv = (std::max)((int)o.minV, (std::min)((int)o.maxV, iv));
+        if (iv == *o.i) return; *o.i = iv; Changed(o);
+    } else if (o.type == OptType::Float && o.f) {
+        if (o.step > 0) v = o.minV + roundf((v - o.minV) / o.step) * o.step;
+        float q = powf(10.f, (float)o.decimals); v = roundf(v * q) / q;
+        v = (std::max)(o.minV, (std::min)(o.maxV, v));
+        if (v == *o.f) return; *o.f = v; Changed(o);
+    }
+}
+
 std::vector<std::string> Options::Pages() const {
     std::vector<std::string> p;
     for (auto& o : m_opts) if (std::find(p.begin(), p.end(), o.page) == p.end()) p.push_back(o.page);
     return p;
 }
 
+static void (*g_changeHook)(const char*, const char*, const char*) = nullptr;
+void SetChangeHook(void (*fn)(const char*, const char*, const char*)) { g_changeHook = fn; }
+void Options::Snapshot() { for (auto& o : m_opts) if (!o.key.empty() && o.type != OptType::Action) m_last[&o] = ValueText(o); }
 void Options::Changed(Option& o) {
     if (!o.key.empty()) m_dirty = true;
+    if (!o.key.empty() && o.type != OptType::Action && g_changeHook) {
+        std::string nv = ValueText(o);
+        auto it = m_last.find(&o);
+        std::string ov = it == m_last.end() ? o.defaultText : it->second;
+        if (ov != nv) g_changeHook(o.key.c_str(), ov.c_str(), nv.c_str());
+        m_last[&o] = nv;
+    }
     if (o.onChange) o.onChange();
 }
 
@@ -67,16 +104,22 @@ void Options::Step(Option& o, int dir) {
         k = ((k + dir) % n + n) % n;
         *o.s = o.choices[k]; break;
     }
-    case OptType::Action: return;
+    case OptType::Buttons: {
+        int n = (int)o.buttonLabels.size(); if (n) o.btnSel = (std::max)(0, (std::min)(n - 1, o.btnSel + dir));
+        return;
+    }
+    case OptType::Action: case OptType::Hotkey: return;
     }
     Changed(o);
 }
 void Options::Activate(Option& o) {
     if (o.type == OptType::Action) { if (o.onChange) o.onChange(); return; }
+    if (o.type == OptType::Buttons) { if (o.btnSel >= 0 && o.btnSel < (int)o.buttonRuns.size() && o.buttonRuns[o.btnSel]) o.buttonRuns[o.btnSel](); return; }
     Step(o, +1);   // bool: toggle, choice: next, number: one step up
 }
 void Options::Reset(Option& o) {
-    if (o.type == OptType::Action || ValueText(o) == o.defaultText) return;
+    if (o.type == OptType::Hotkey) { if (!o.noUnbind) SetValueText(o, "none | none"); return; }   // hotkeys: Y / Delete clears the binding
+    if (o.type == OptType::Action || o.type == OptType::Buttons || ValueText(o) == o.defaultText) return;
     switch (o.type) {
     case OptType::Bool: *o.b = o.defaultText == "true"; break;
     case OptType::Int: *o.i = atoi(o.defaultText.c_str()); break;
@@ -93,7 +136,7 @@ std::string Options::ValueText(const Option& o) const {
     case OptType::Bool: return *o.b ? "true" : "false";
     case OptType::Int: snprintf(b, sizeof(b), "%d", *o.i); return b;
     case OptType::Float: snprintf(b, sizeof(b), "%.*f", o.decimals, *o.f); return b;
-    case OptType::Choice: return *o.s;
+    case OptType::Choice: case OptType::Hotkey: return *o.s;
     default: return "";
     }
 }

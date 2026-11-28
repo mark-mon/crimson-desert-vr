@@ -14,8 +14,9 @@ int FrameEye();           // view of the frame being rendered, from any thread: 
 int PassIndex();
 int SyncPass();           // CDVR synchronized stereo: 0 left frame (clock runs), 1 right frame (clock held), -1 not synchronized          // pass of the tick being rendered (game thread's state): 0 first, 1 second
 bool NativeActive();      // stereo eyes are being rendered (gameplay camera active): Native or Warp
+bool ReconActive();       // stereo reconstruction: one centre view per tick, both eyes rebuilt at present (xr_screen)
 bool WarpActive();        // frame warp: one eye per tick, alternating (CurrentPass / FrameEye = that eye)
-void SetStereoMode(int vrMode);  // 0 flat, 1 mono, 2 native, 3 warp (menu)
+void SetStereoMode(int vrMode);  // 0 flat, 1 mono, 2 native, 3 warp, 4 reconstruction (menu)
 void SetNativeMode(bool on);  // VRMode switched at run time (menu)
 void NoteMainView();      // camera hook: the gameplay camera was updated this frame
 int NextEye();            // CDVR camhook: main-view update -> its eye (-1 mono); also NoteMainView

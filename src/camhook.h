@@ -1,11 +1,18 @@
 #pragma once
 #include <cstdint>
 #include <vector>
+#include <initializer_list>
 // Game camera hook (main view getter) - see camhook.cpp.
 namespace camhook {
 void CullFovDev(float deg);  // dev: cdvr_aim.trigger "cf<deg>" (-1 = config)
 void Install();
 std::vector<uintptr_t> FindPattern(const char* pattern);
+// exact signature first, then looser fallbacks; the first one with exactly one match wins (what: name for the log / compat)
+std::vector<uintptr_t> FindPatternAny(std::initializer_list<const char*> patterns, const char* what);
+// CDVR 1.1: the drawn view of the main camera (reconstruction source): tangents left right up down, near plane
+bool MainViewCamera(float tan[4], float* nearZ);
+// head steering (aim.cpp) in HeadInCamera mode: the game's own camera yaw / pitch before the head pose
+bool NodeGameCamera(float* yawDeg, float* pitchDeg);
 uintptr_t FuncStart(uintptr_t addr);  // function containing addr (exception table), 0 if unknown  // exe code, read with ReadProcessMemory
 long long FlashPresent();
 int FlashStride();  // dev: save every Nth present after the flash  // dev: present count when the 180-deg flash camera was built (-1 none)

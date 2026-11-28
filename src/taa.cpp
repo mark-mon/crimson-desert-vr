@@ -468,8 +468,11 @@ void* OrigFor(void* self, int slot) {
     void** vt = *reinterpret_cast<void***>(self);
     for (int i = 0; i < g_nvt; ++i)
         if (g_vts[i].vt == vt && g_vts[i].orig[slot]) return g_vts[i].orig[slot];
+    // vtable copied by another layer: only a hooked vtable whose entry in this slot is the same function as the copy's
+    // (1.3.0 took the first vtable with any original in this slot: a command list's slot 47 ClearDepthStencilView could
+    // get a device's slot 47 CreatePipelineState - the scene depth was never cleared, the 3D picture went black)
     for (int i = 0; i < g_nvt; ++i)
-        if (g_vts[i].orig[slot]) return g_vts[i].orig[slot];  // vtable copied by another layer
+        if (g_vts[i].orig[slot] && g_vts[i].vt[slot] == vt[slot]) return g_vts[i].orig[slot];
     return nullptr;
 }
 

@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <algorithm>
 #include <map>
@@ -41,9 +42,19 @@
 #include "hud_layer.h"
 #include "vrkit_menu_d3d12.h"
 #include "vrkit_menu_placement.h"
+#include "shot.h"
+#include "depthgrab.h"
 
 namespace xr {
 namespace {
+// the field of view an image was rendered with: the asymmetric eye frustum (Native) or the symmetric one
+inline void SetFov(XrFovf& f, const vrs::UsedSample& u) {
+    if (u.tanL > 0.f) {
+        f.angleLeft = -atanf(u.tanL); f.angleRight = atanf(u.tanR); f.angleUp = atanf(u.tanU); f.angleDown = -atanf(u.tanD);
+    } else {
+        f.angleLeft = -atanf(u.tanHalfH); f.angleRight = atanf(u.tanHalfH); f.angleUp = atanf(u.tanHalfV); f.angleDown = -atanf(u.tanHalfV);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // OpenXR function table
@@ -161,6 +172,7 @@ ID3D12Resource* g_inter = nullptr;  // copy of the game's backbuffer
 ID3D12Resource* g_held[2] = {};
 bool g_heldValid[2] = {};
 ID3D12Resource* g_rebuiltSrv = nullptr;  // frame warp: the image in SRV slot 3
+ID3D12Resource* g_rebuiltSrv2 = nullptr;  // reconstruction: the right eye in SRV slot 4
 UINT g_srvInc = 0;
 DXGI_FORMAT g_interFmt = DXGI_FORMAT_UNKNOWN;
 UINT64 g_interW = 0;
@@ -671,8 +683,9 @@ bool EnsureGpuResources() {
     SafeRelease(blob);
     if (FAILED(hr)) return false;
 
-    // slot 0 the game's image, 1 and 2 the held eye images (frame warp), 3 the rebuilt eye (frame warp)
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    // slot 0 the game's image, 1 and 2 the held eye images (frame warp), 3 the rebuilt eye (frame warp; reconstruction:
+    // the left eye), 4 the reconstructed right eye
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_srvHeap)))) return false;
     g_srvInc = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     g_rtvInc = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -732,7 +745,7 @@ bool EnsureIntermediate(const D3D12_RESOURCE_DESC& bb) {
     SafeRelease(g_inter);
     for (auto*& h : g_held) SafeRelease(h);
     g_heldValid[0] = g_heldValid[1] = false;
-    g_rebuiltSrv = nullptr;
+    g_rebuiltSrv = g_rebuiltSrv2 = nullptr;
 
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC rd{};
@@ -760,6 +773,7 @@ bool EnsureIntermediate(const D3D12_RESOURCE_DESC& bb) {
     g_interW = bb.Width;
     g_interH = bb.Height;
     LOG("Game backbuffer: %llu x %u, format %d", bb.Width, bb.Height, (int)bb.Format);
+    depthgrab::SetTarget((unsigned)bb.Width, bb.Height);  // reconstruction without an upscaler: the scene depth has this size
     if (bb.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
         LOG("Note: 10-bit backbuffer. If colours look washed out, turn HDR off in the game.");
     return true;
@@ -889,16 +903,17 @@ bool EnsureHeld() {
 }
 
 // Frame warp: the rebuilt eye image (warp.cpp) in SRV slot 3; recreated views when it changes.
-void SetRebuiltSrv(ID3D12Resource* r) {
-    if (r == g_rebuiltSrv) return;
-    g_rebuiltSrv = r;
+void SetRebuiltSrv(ID3D12Resource* r, int slot = 3) {
+    ID3D12Resource*& cur = slot == 4 ? g_rebuiltSrv2 : g_rebuiltSrv;
+    if (r == cur) return;
+    cur = r;
     D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
     sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sd.Texture2D.MipLevels = 1;
     D3D12_CPU_DESCRIPTOR_HANDLE h = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    h.ptr += 3 * (SIZE_T)g_srvInc;
+    h.ptr += (SIZE_T)slot * g_srvInc;
     g_device->CreateShaderResourceView(r, &sd, h);
 }
 
@@ -951,7 +966,7 @@ void RecordAndSubmit(ID3D12Resource* backbuffer, uint32_t imageIndex, uint32_t l
     g_list->SetGraphicsRootSignature(g_rootSig);
     g_list->SetDescriptorHeaps(1, &g_srvHeap);
     D3D12_GPU_DESCRIPTOR_HANDLE srcTable = g_srvHeap->GetGPUDescriptorHandleForHeapStart();
-    if (!backbuffer && heldEye >= 0 && heldEye <= 2) srcTable.ptr += (UINT64)(1 + heldEye) * g_srvInc;
+    if (!backbuffer && heldEye >= 0 && heldEye <= 3) srcTable.ptr += (UINT64)(1 + heldEye) * g_srvInc;
     g_list->SetGraphicsRootDescriptorTable(0, srcTable);
     const float sharpen = (std::max)(0.f, vr::g_config.lumaSharpen);
     const float consts[4] = {0, sharpen, 1.f / (float)(std::max)((UINT64)1, g_interW), 1.f / (float)(std::max)(1u, g_interH)};
@@ -1154,7 +1169,9 @@ const XrCompositionLayerBaseHeader* MenuFrame() {
     ++g_xrFramesThisSecond;
     if (now - g_xrFpsTick >= 1000) { g_xrFps = g_xrFramesThisSecond; g_xrFramesThisSecond = 0; g_xrFpsTick = now; }
     g_menuVisible = false;
-    if (!EnsureMenu() || !vrkit::menu12::Update()) {
+    const bool menuOk = EnsureMenu();
+    if (menuOk) menu_options::PerFrame();   // CDVR 1.1: hotkeys, first person, the panel's mouse
+    if (!menuOk || !vrkit::menu12::Update()) {
         g_menuPlacer.Update(false, false, XrPosef{{0, 0, 0, 1}, {0, 0, 0}});  // re-anchor next time it opens
         return nullptr;
     }
@@ -1502,7 +1519,9 @@ void NoteHudPlacement(int p) {
     s_since = now;
 }
 
+std::atomic<bool> g_hudHidden{false};  // CDVR 1.1: F7
 const XrCompositionLayerBaseHeader* HudFrame(bool onScreen, float screenW, float screenH) {
+    if (g_hudHidden.load()) return nullptr;
     if (!vr::g_config.hudLayer || !hud::Active() || !hud::Texture()) {
         if (g_hudMovie.exchange(false)) LOG("HUD: letterboxed cinematic mode ended (no HUD image)");
         g_movieRun = 0;
@@ -1779,6 +1798,70 @@ void SaveXrImage(ID3D12Resource* img, UINT slice, D3D12_RESOURCE_STATES state, c
     rb->Release();
 }
 
+// CDVR 1.1 screenshot (Delete / panel): the eye image(s) of this frame at full resolution -> PNG on a worker thread.
+// views: 1 = slice 0 (left eye), 2 = slices 0 and 1 side by side (both eyes; mono / flat images have one slice).
+void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET) {
+    D3D12_RESOURCE_DESC d = img->GetDesc();
+    if (views > (int)d.DepthOrArraySize) views = (int)d.DepthOrArraySize;
+    if (views < 1) views = 1;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
+    UINT64 one = 0;
+    g_device->GetCopyableFootprints(&d, 0, 1, 0, &fp[0], nullptr, nullptr, &one);
+    fp[0].Offset = 0;
+    fp[1] = fp[0];
+    fp[1].Offset = (one + 65535) & ~65535ull;
+    const UINT64 total = fp[1].Offset * (views > 1 ? 2 : 1) + (views > 1 ? one : 0);
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = views > 1 ? fp[1].Offset + one : one;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    (void)total;
+    ID3D12Resource* rb = nullptr;
+    if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) {
+        LOG("Screenshot: readback buffer failed");
+        return;
+    }
+    int f = g_frameIdx;
+    g_frameIdx = (g_frameIdx + 1) % kFrames;
+    if (g_fence->GetCompletedValue() < g_allocFence[f]) {
+        g_fence->SetEventOnCompletion(g_allocFence[f], g_fenceEvent);
+        WaitForSingleObject(g_fenceEvent, 1000);
+    }
+    g_alloc[f]->Reset();
+    g_list->Reset(g_alloc[f], nullptr);
+    auto b0 = Transition(img, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g_list->ResourceBarrier(1, &b0);
+    for (int v = 0; v < views; ++v) {
+        D3D12_TEXTURE_COPY_LOCATION dst{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        dst.PlacedFootprint = fp[v];
+        D3D12_TEXTURE_COPY_LOCATION src{img, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        src.SubresourceIndex = (UINT)v;
+        g_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    auto b1 = Transition(img, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    g_list->ResourceBarrier(1, &b1);
+    g_list->Close();
+    ID3D12CommandList* lists[] = {g_list};
+    g_queue->ExecuteCommandLists(1, lists);
+    g_queue->Signal(g_fence, ++g_fenceValue);
+    g_allocFence[f] = g_fenceValue;
+    g_fence->SetEventOnCompletion(g_fenceValue, g_fenceEvent);
+    WaitForSingleObject(g_fenceEvent, 2000);
+    uint8_t* data = nullptr;
+    D3D12_RANGE r{0, (SIZE_T)bd.Width};
+    if (SUCCEEDED(rb->Map(0, &r, reinterpret_cast<void**>(&data)))) {
+        const uint8_t* rows[2] = {data + fp[0].Offset, data + fp[1].Offset};
+        shot::SaveAsync(shot::NextPath(), rows, fp[0].Footprint.RowPitch, (unsigned)d.Width, d.Height, (int)d.Format, views);
+        rb->Unmap(0, nullptr);
+    }
+    rb->Release();
+}
+
 // ---------------------------------------------------------------------------
 // VRMode Native: the game renders two frames per tick (stereo_render), left eye then right eye, and presents each.
 // One OpenXR frame spans both presents: the first opens it (wait/begin, acquire a double-wide image), each present
@@ -1895,10 +1978,7 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
             XrCompositionLayerProjectionView& pv = nf.views[1];
             pv.pose.orientation = {used.abs.q[0], used.abs.q[1], used.abs.q[2], used.abs.q[3]};
             pv.pose.position = {used.abs.p[0], used.abs.p[1], used.abs.p[2]};
-            pv.fov.angleLeft = -atanf(used.tanHalfH);
-            pv.fov.angleRight = atanf(used.tanHalfH);
-            pv.fov.angleUp = atanf(used.tanHalfV);
-            pv.fov.angleDown = -atanf(used.tanHalfV);
+            SetFov(pv.fov, used);
             pv.subImage.swapchain = g_xrSwap;
             pv.subImage.imageRect = {{0, 0}, {(int32_t)eyeW, (int32_t)eyeH}};
             pv.subImage.imageArrayIndex = 1;
@@ -1912,10 +1992,7 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
         XrCompositionLayerProjectionView& pv = nf.views[eye];
         pv.pose.orientation = {used.abs.q[0], used.abs.q[1], used.abs.q[2], used.abs.q[3]};
         pv.pose.position = {used.abs.p[0], used.abs.p[1], used.abs.p[2]};
-        pv.fov.angleLeft = -atanf(used.tanHalfH);
-        pv.fov.angleRight = atanf(used.tanHalfH);
-        pv.fov.angleUp = atanf(used.tanHalfV);
-        pv.fov.angleDown = -atanf(used.tanHalfV);
+        SetFov(pv.fov, used);
         pv.subImage.swapchain = g_xrSwap;
         pv.subImage.imageRect = {{0, 0}, {(int32_t)eyeW, (int32_t)eyeH}};
         pv.subImage.imageArrayIndex = (uint32_t)eye;
@@ -1989,6 +2066,7 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
         SaveXrImage(g_xrImages[nf.idx].texture, 1);  // right eye
         g_menuShot = true;
     }
+    if (nf.acquired && nf.filled && shot::Take()) SavePngShot(g_xrImages[nf.idx].texture, vr::g_config.screenshotView ? 2 : 1);
     if (nf.acquired) {
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         xrReleaseSwapchainImage(g_xrSwap, &ri);
@@ -2047,6 +2125,136 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
             sqrtf(dx * dx + dy * dy + dz * dz) * 1000.f, (l.fov.angleRight - l.fov.angleLeft) * 57.2958f,
             (l.fov.angleUp - l.fov.angleDown) * 57.2958f);
     }
+}
+
+// ---------------------------------------------------------------------------
+// CDVR 1.1: VRMode Recon - stereo reconstruction. The game draws ONE head-centred view per tick (as Mono, a little
+// wider: ReconCover); at its present both eyes are rebuilt from that picture and its depth (warp::ReconBuild) and
+// submitted as a two-view projection layer, each eye with its own pose and field of view. Every eye is new every frame,
+// at the game's full frame rate - about twice what Native stereo (two game frames per VR frame) reaches.
+// Without a fresh depth capture (DLSS / FSR off, a menu) the picture goes to both eyes as in Mono.
+// ---------------------------------------------------------------------------
+uint64_t g_reconFrames = 0, g_reconFallbacks = 0;
+void ReconPresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
+    CloseNativeFrameEmpty();
+    warp::Poll();
+    XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+    XrFrameState fs{XR_TYPE_FRAME_STATE};
+    if (!Check(xrWaitFrame(g_session, &waitInfo, &fs), "xrWaitFrame")) { vrs::CountPresent(); return; }
+    XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
+    if (!Check(xrBeginFrame(g_session, &beginInfo), "xrBeginFrame")) { vrs::CountPresent(); return; }
+    UpdateRecenter(fs.predictedDisplayTime);
+    PublishHeadSample(fs.predictedDisplayTime);
+    XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    const XrCompositionLayerBaseHeader* layers[4];
+    uint32_t layerCount = 0;
+    vrs::UsedSample used;
+    const bool haveUsed = vrs::UsedForPresent(vrs::PresentCount(), vr::g_config.poseLatencyFrames, &used) && used.eye < 0;
+    if (fs.shouldRender && haveUsed) {
+        uint32_t idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (Check(xrAcquireSwapchainImage(g_xrSwap, &ai, &idx), "xrAcquireSwapchainImage")) {
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wi.timeout = XR_INFINITE_DURATION;
+            if (Check(xrWaitSwapchainImage(g_xrSwap, &wi), "xrWaitSwapchainImage")) {
+                RecordAndSubmit(bb, idx, 0);   // the game's picture -> g_inter (and the left eye, as the fallback)
+                warp::BeginPresent(0, used.serial);
+                const vrs::HeadSample h = vrs::LatestHead();
+                const float ws = vr::g_config.worldScale, sep = vr::g_config.ipdScale * vr::g_config.reconParallax * ws;
+                warp::ReconEye eyes[2];
+                for (int e = 0; e < 2; ++e) {
+                    float M[3][3];
+                    vrs::QuatToMat3(h.eye[e].q, M);   // eye -> head (column-vector rotation: head = M eye)
+                    memcpy(eyes[e].rot, M, sizeof(M));
+                    for (int i = 0; i < 3; ++i) eyes[e].off[i] = h.eye[e].p[i] * sep;
+                    eyes[e].tan[0] = -h.eyeTan[e][2];
+                    eyes[e].tan[1] = h.eyeTan[e][3];
+                    eyes[e].tan[2] = h.eyeTan[e][0];
+                    eyes[e].tan[3] = -h.eyeTan[e][1];
+                }
+                warp::ReconParams rp;
+                rp.nearLimit = vr::g_config.reconNearLimit * ws;
+                rp.reach = vr::g_config.reconGapReach;
+                rp.soft = vr::g_config.reconBlend;
+                rp.detail = vr::g_config.reconDetail;
+                rp.guard = vr::g_config.reconEdgeGuard;
+                rp.debug = vr::g_config.reconDebug;
+                ID3D12Resource* out[2] = {};
+                const bool rebuilt = h.valid && warp::ReconBuild(g_inter, TypedFormat(g_interFmt), eyeW, eyeH, eyes, rp, out);
+                float R[3][3];
+                vrs::QuatToMat3(used.abs.q, R);
+                for (int e = 0; e < 2; ++e) {
+                    XrCompositionLayerProjectionView& v = pv[e];
+                    v.subImage.swapchain = g_xrSwap;
+                    v.subImage.imageRect = {{0, 0}, {(int32_t)eyeW, (int32_t)eyeH}};
+                    v.subImage.imageArrayIndex = (uint32_t)e;
+                    if (rebuilt) {
+                        SetRebuiltSrv(out[e], 3 + e);
+                        RecordAndSubmit(nullptr, idx, (uint32_t)e, -1, 2 + e);
+                        float q[4];
+                        vrs::QuatMul(used.abs.q, h.eye[e].q, q);   // the eye's orientation in LOCAL space
+                        v.pose.orientation = {q[0], q[1], q[2], q[3]};
+                        const float* ep = h.eye[e].p;
+                        v.pose.position = {used.abs.p[0] + R[0][0] * ep[0] + R[0][1] * ep[1] + R[0][2] * ep[2],
+                                           used.abs.p[1] + R[1][0] * ep[0] + R[1][1] * ep[1] + R[1][2] * ep[2],
+                                           used.abs.p[2] + R[2][0] * ep[0] + R[2][1] * ep[1] + R[2][2] * ep[2]};
+                        v.fov.angleLeft = -atanf(h.eyeTan[e][2]);
+                        v.fov.angleRight = atanf(h.eyeTan[e][3]);
+                        v.fov.angleUp = atanf(h.eyeTan[e][0]);
+                        v.fov.angleDown = -atanf(h.eyeTan[e][1]);
+                    } else {   // mono fallback: the drawn picture to both eyes, at the pose it was drawn with
+                        if (e == 1) RecordAndSubmit(nullptr, idx, 1);
+                        v.pose.orientation = {used.abs.q[0], used.abs.q[1], used.abs.q[2], used.abs.q[3]};
+                        v.pose.position = {used.abs.p[0], used.abs.p[1], used.abs.p[2]};
+                        v.fov.angleLeft = -atanf(used.tanHalfH);
+                        v.fov.angleRight = atanf(used.tanHalfH);
+                        v.fov.angleUp = atanf(used.tanHalfV);
+                        v.fov.angleDown = -atanf(used.tanHalfV);
+                    }
+                }
+                if (!rebuilt) ++g_reconFallbacks;
+                if (XrShotRequested()) { SaveXrImage(g_xrImages[idx].texture); SaveXrImage(g_xrImages[idx].texture, 1); g_menuShot = true; }
+                if (shot::Take()) SavePngShot(g_xrImages[idx].texture, vr::g_config.screenshotView ? 2 : 1);
+                XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                xrReleaseSwapchainImage(g_xrSwap, &ri);
+                const bool scriptedScreen = vr::g_config.scriptedOnScreen && camhook::ScriptedCamera();
+                static XrCompositionLayerQuad sq[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
+                if (scriptedScreen) {   // scripted-camera scenes on the theater screen (each eye its own image)
+                    const float w = vr::g_config.screenWidth;
+                    for (int e = 0; e < 2; ++e) {
+                        sq[e].space = g_localSpace;
+                        sq[e].eyeVisibility = e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+                        sq[e].subImage = pv[e].subImage;
+                        sq[e].pose = g_screenPose;
+                        sq[e].size = {w, w * (float)eyeH / (float)(eyeW ? eyeW : 1)};
+                        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&sq[e]);
+                    }
+                } else {
+                    proj.space = g_localSpace;
+                    proj.viewCount = 2;
+                    proj.views = pv;
+                    layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
+                }
+                ++g_reconFrames;
+                if (g_reconFrames == 1 || g_reconFrames % 1800 == 0)
+                    LOG("Reconstruction: %llu VR frames (%llu shown as mono: no fresh depth), eye images %u x %u, %s", (unsigned long long)g_reconFrames,
+                        (unsigned long long)g_reconFallbacks, eyeW, eyeH, warp::ReconStatus());
+            }
+        }
+    }
+    if (fs.shouldRender && layerCount)
+        if (const XrCompositionLayerBaseHeader* hl = HudFrame(false, 0, 0)) layers[layerCount++] = hl;
+    if (fs.shouldRender)
+        if (const XrCompositionLayerBaseHeader* m = MenuFrame()) layers[layerCount++] = m;
+    g_menuShot = false;
+    XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+    ei.displayTime = fs.predictedDisplayTime;
+    ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    ei.layerCount = layerCount;
+    ei.layers = layers;
+    Check(xrEndFrame(g_session, &ei), "xrEndFrame");
+    vrs::CountPresent();
 }
 
 }  // namespace
@@ -2133,14 +2341,21 @@ void OnPresent(IDXGISwapChain* sc) {
         return;
     }
     const bool native = (vr::g_config.vrMode == 2 || vr::g_config.vrMode == 3) && stereo_render::NativeActive();
+    const bool recon = vr::g_config.vrMode == 4 && stereo_render::ReconActive();   // CDVR 1.1
     if (!EnsureIntermediate(bd) ||
-        !EnsureXrSwapchain((uint32_t)bd.Width, bd.Height, native ? 2u : 1)) {
+        !EnsureXrSwapchain((uint32_t)bd.Width, bd.Height, native || recon ? 2u : 1)) {
         bb->Release();
         return;
     }
     if (native) {
         NativePresent(bb, g_xrW, g_xrH);
         bb->Release();
+        return;
+    }
+    if (recon) {
+        ReconPresent(bb, g_xrW, g_xrH);
+        bb->Release();
+        if (++g_frameCount == 1) LOG("First VR frame submitted");
         return;
     }
     CloseNativeFrameEmpty();  // left native mode mid-frame
@@ -2187,6 +2402,7 @@ void OnPresent(IDXGISwapChain* sc) {
                     SaveXrImage(g_xrImages[idx].texture);
                     g_menuShot = true;
                 }
+                if (shot::Take()) SavePngShot(g_xrImages[idx].texture, 1);   // CDVR 1.1 screenshot (Delete)
                 XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 xrReleaseSwapchainImage(g_xrSwap, &ri);
 
@@ -2294,6 +2510,8 @@ void OnPresent(IDXGISwapChain* sc) {
 }
 
 bool HudMovieMode() { return g_hudMovie.load(); }
+void SetHudHidden(bool h) { g_hudHidden = h; }
+bool HudHidden() { return g_hudHidden.load(); }
 
 void RequestRecenter() { g_needRecenter = true; }
 void RequestShotBurst(int delayMs) {

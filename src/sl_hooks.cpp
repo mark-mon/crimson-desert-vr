@@ -14,6 +14,7 @@
 #include <d3d12.h>
 
 #include "config.h"
+#include "vr_shared.h"
 #include "log.h"
 #include "fovdlss.h"
 #include "stereo_edge.h"
@@ -570,10 +571,12 @@ thread_local ID3D12Resource* t_rebuiltMv = nullptr;
 void WarpCapture(void* cmd) {
     ID3D12Resource* rebuilt = t_rebuiltMv;
     t_rebuiltMv = nullptr;
-    if (!warp::Wanted() || !cmd || stereo_render::FrameEye() < 0) return;
+    const bool recon = stereo_render::ReconActive();  // CDVR 1.1: reconstruction keeps the centre view's depth as eye 0
+    if (!warp::Wanted() || !cmd || (stereo_render::FrameEye() < 0 && !recon)) return;
     stereo_edge::Inputs in;
     uint8_t tag[64], res[128];
     if (!EdgeInputs(&in, tag, res)) return;
+    if (recon) in.eye = 0;
     if (rebuilt) {
         in.mv = rebuilt;
         in.mvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -670,8 +673,16 @@ void FoveatedDlssEye() {
     float gx = 0.f, gy = 0.f;
     if (fovdlss::LastRenderSize(w, h) && vrs::GazeForCurrentEye((float)w / (float)h, &gx, &gy))
         fovdlss::SetEyeCenter(eye, 0.5f + 0.5f * gx, 0.5f - 0.5f * gy);
-    else
-        fovdlss::SetEyeCenter(eye, 0.5f, 0.5f);
+    else {
+        // CDVR 1.3.1: with the asymmetric eye frustum (Native) the eye's optical centre is off the image centre
+        float cx = 0.5f, cy = 0.5f;
+        const vrs::HeadSample h = vrs::LatestHead();
+        if (h.valid && stereo_render::NativeActive() && vr::g_config.asymmetricEyes) {
+            const float L = h.eyeTan[eye][2], R = h.eyeTan[eye][3], U = h.eyeTan[eye][0], D = h.eyeTan[eye][1];
+            if (L + R > 0.1f && U + D > 0.1f) cx = L / (L + R), cy = U / (U + D);
+        }
+        fovdlss::SetEyeCenter(eye, cx, cy);
+    }
 }
 
 SlResult Hk_Evaluate(Feature f, const void* frame, const SlBase** inputs, uint32_t n, void* cmd) {

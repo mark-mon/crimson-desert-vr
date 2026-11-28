@@ -1,4 +1,5 @@
 #include "render_size.h"
+#include "recon_view.h"
 #include <atomic>
 #include "cam_prev.h"
 #include "eye_history.h"
@@ -299,8 +300,19 @@ Size DesiredInner() {
     float ppt = std::max(rw / spanX, rh / spanY) * c.renderScale;  // pixels per unit of tangent
     tanV *= c.fovScale;
     tanH *= c.fovScale;
+    float rhx = 0, rhy = 0;
+    if (c.vrMode == 4 && reconview::EyeSizeView(t, c.reconEyeCover, &rhx, &rhy)) {   // reconstruction: eye-size view
+        tanH = rhx * c.fovScale;
+        tanV = rhy * c.fovScale;
+    }
     int w = (int)lroundf(2.f * tanH * ppt / 8.f) * 8;
     int h = (int)lroundf(2.f * tanV * ppt / 8.f) * 8;
+    if (c.vrMode == 2 && c.asymmetricEyes) {   // Native: each eye's own off-centre frustum - the headset's own size
+        const float sx = std::max(t[0][2] + t[0][3], t[1][2] + t[1][3]) * c.fovScale;
+        const float sy = std::max(t[0][0] + t[0][1], t[1][0] + t[1][1]) * c.fovScale;
+        w = (int)lroundf(sx * ppt / 8.f) * 8;
+        h = (int)lroundf(sy * ppt / 8.f) * 8;
+    }
     unsigned mw = 0, mh = 0;
     xr::MaxSwapchainSize(&mw, &mh);
     const int maxW = mw ? (int)mw : 4096, maxH = mh ? (int)mh : 4096;  // per-eye array slices: full max width each

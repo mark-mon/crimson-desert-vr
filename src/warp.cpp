@@ -13,6 +13,8 @@
 // Lab (WarpLab, in Native stereo): the right eye is rebuilt from the left one and shown instead of the real right eye,
 // with the real right camera, to check the rebuild against what the game draws.
 #include "warp.h"
+#include "camhook.h"
+#include "depthgrab.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -37,6 +39,7 @@ namespace warp {
 namespace {
 
 #include "warp_rebuild.inc"
+#include "recon_shader.inc"
 
 struct RebuildConstants {
     float dRight[4], dUp[4], dBack[4], dPos[4];
@@ -118,6 +121,7 @@ uint32_t CapSerial(int eye, const Cap& c) { return g_serialBase[eye] + c.ord + (
 Cap g_cap[2][kCaps];
 const Cap& CurCap(int eye) { return g_cap[eye][Cur(eye)]; }
 std::atomic<long> g_rebuilds{0}, g_captures{0};
+ULONGLONG g_lastCapAt = 0;  // the last upscaler capture (reconstruction prefers it while fresh)
 std::atomic<int> g_backSign{1};  // dev: +1 column 2 of the camera is "back", -1 it is "forward"
 std::atomic<bool> g_motion{false};
 std::atomic<bool> g_objects{true};     // moving things from the drawn eye, found by its motion vectors (WarpObjects)
@@ -449,7 +453,8 @@ void Init(ID3D12Device* dev, ID3D12CommandQueue* queue) {
 }
 
 bool Wanted() {
-    return stereo_render::WarpActive() || ((vr::g_config.warpLab || vr::g_config.devCapture) && stereo_render::NativeActive());
+    return stereo_render::WarpActive() || stereo_render::ReconActive() ||
+           ((vr::g_config.warpLab || vr::g_config.devCapture) && stereo_render::NativeActive());
 }
 
 // Dev: write the current capture of `eye` (depth, motion vectors, camera) on a list of our own (no rebuild needed).
@@ -510,6 +515,21 @@ void OnUpscalerInputs(ID3D12GraphicsCommandList* cl, const stereo_edge::Inputs& 
         }
     }
     cap.valid = CameraOfPass(eye, in, &cap.cam, &cap.prev) || CameraOf(eye, &cap.cam, &cap.prev);  // this pass's camera
+    if (!cap.valid && stereo_render::ReconActive()) {
+        // CDVR 1.1: reconstruction needs only the drawn view's tangents and near plane - taken from the projection the
+        // mod itself gives the main view (camhook), so it does not depend on the game's GPU camera buffer layout
+        float t[4], nz = 0.f;
+        if (camhook::MainViewCamera(t, &nz)) {
+            cap.cam = Eye{};
+            memcpy(cap.cam.tan, t, sizeof(t));
+            cap.cam.nearZ = nz;
+            cap.cam.valid = true;
+            cap.prev = cap.cam;
+            cap.valid = true;
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; LOG("Reconstruction: drawn view from the main camera (tan %.3f %.3f %.3f %.3f, near %.3f)", t[0], t[1], t[2], t[3], nz); }
+        }
+    }
     memcpy(cap.sl, in.sl, sizeof(cap.sl));
     cap.haveSl = in.haveSl;
     cap.mvUv[0] = in.pixPerMvX / (float)in.w;
@@ -522,6 +542,7 @@ void OnUpscalerInputs(ID3D12GraphicsCommandList* cl, const stereo_edge::Inputs& 
         if (d < g_serialMinD[eye]) g_serialMinD[eye] = d;
     }
     ++g_capSeq[eye];
+    g_lastCapAt = GetTickCount64();
     if (g_captures++ == 0)
         LOG("Frame warp: first capture (eye %d, %d x %d at %d,%d, %.1f px per motion unit)", eye, in.w, in.h, in.x, in.y, in.pixPerMvX);
 }
@@ -796,6 +817,333 @@ void Hold(int eye) {
     g_heldPrev[eye] = prev;
     g_held[eye] = cam;
     g_heldValid[eye] = true;
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CDVR 1.1: stereo reconstruction (recon_shader.inc)
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+struct ReconConstants {
+    float sTan[4];
+    float eTan[2][4];
+    float eM[2][3][4];
+    float eR[2][3][4];
+    float eOff[2][4];
+    float misc[4], misc2[4], misc3[4], misc4[4];
+};
+ID3D12RootSignature* g_rRoot = nullptr;
+ID3D12PipelineState *g_rClear = nullptr, *g_rForward = nullptr, *g_rTiles = nullptr, *g_rResolve = nullptr, *g_rBlend = nullptr;
+ID3D12DescriptorHeap* g_rHeap = nullptr;
+// 1.3.2 (GOTGVR 0.6.97 performance path): per eye a resolved image (Resolve -> Blend), the eye image, and the tile
+// offsets double-buffered (this frame's / last frame's, held over frames) + the tile colour correction
+ID3D12Resource *g_rMap[2] = {}, *g_rOut[2] = {}, *g_rTmp[2] = {}, *g_rTileA[2][2] = {}, *g_rTileB[2] = {};
+UINT g_rMapW = 0, g_rMapH = 0, g_rOutW = 0, g_rOutH = 0, g_rTilesX = 0, g_rTilesY = 0;
+int g_rTileCur = 0;
+long g_rTileFrames = 0;   // frames the tile offsets have been kept (0 = no history)
+bool g_rFailed = false;
+std::atomic<long> g_rBuilds{0}, g_rMisses{0};
+double g_rCpuMs = 0;
+constexpr UINT kRSrv = 3, kRUav = 7;
+constexpr UINT kRTable = kRSrv + kRUav;   // t0 colour, t1 depth, t2 resolved; u0 map 0, u1 map 1, u2 resolved, u3 out, u4 tileA, u5 tileB, u6 tile prev
+
+bool ReconPipelines() {
+    if (g_rRoot) return true;
+    if (g_rFailed || !g_dev) return false;
+    g_rFailed = true;
+    using Compile_t = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT,
+                                       UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = m ? reinterpret_cast<Compile_t>(GetProcAddress(m, "D3DCompile")) : nullptr;
+    if (!compile) { LOG("Reconstruction: d3dcompiler_47 missing"); return false; }
+    D3D12_DESCRIPTOR_RANGE ranges[2]{};
+    ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kRSrv, 0, 0, 0};
+    ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kRUav, 0, 0, kRSrv};
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {2, ranges};
+    D3D12_STATIC_SAMPLER_DESC ss{};
+    ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    ss.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rsd{2, params, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob *blob = nullptr, *err = nullptr;
+    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+        FAILED(g_dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_rRoot)))) {
+        LOG("Reconstruction: root signature failed");
+        g_rRoot = nullptr;
+        return false;
+    }
+    const struct { const char* entry; ID3D12PipelineState** out; } stages[5] = {{"Clear", &g_rClear}, {"Forward", &g_rForward}, {"Tiles", &g_rTiles},
+                                                                            {"Resolve", &g_rResolve}, {"Blend", &g_rBlend}};
+    for (const auto& st : stages) {
+        ID3DBlob *cs = nullptr, *e = nullptr;
+        if (FAILED(compile(kReconHlsl, sizeof(kReconHlsl) - 1, "cdvr_recon", nullptr, nullptr, st.entry, "cs_5_1", 1 << 15 /* O3 */, 0, &cs, &e))) {
+            LOG("Reconstruction: shader %s failed: %s", st.entry, e ? (const char*)e->GetBufferPointer() : "?");
+            g_rRoot = nullptr;
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = g_rRoot;
+        pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        if (FAILED(g_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(st.out)))) {
+            LOG("Reconstruction: pipeline %s failed", st.entry);
+            g_rRoot = nullptr;
+            return false;
+        }
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * kRTable, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (FAILED(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_rHeap)))) { g_rRoot = nullptr; return false; }
+    g_rFailed = false;
+    LOG("Reconstruction: pipelines ready (forward into both eyes' key maps; per eye tiles, resolve, blend band)");
+    return true;
+}
+}  // namespace
+
+bool ReconSourceTangents(float tan[4]) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!CurCap(0).valid) return false;
+    memcpy(tan, CurCap(0).cam.tan, 16);
+    return true;
+}
+
+bool ReconBuild(ID3D12Resource* srcColor, DXGI_FORMAT colorFmt, unsigned outW, unsigned outH, const ReconEye eyes[2],
+                const ReconParams& rp, ID3D12Resource* out[2]) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_dev || !g_queue || !srcColor || !outW || !outH || !Pipelines() || !ReconPipelines()) { ++g_rMisses; return false; }
+    // the centre view's depth: the upscaler capture (DLSS / FSR, same frame) when it is fresh, else the scene depth
+    // copied before the game clears it (depthgrab: no upscaler needed, one frame behind the picture)
+    Cap capLocal = CurCap(0);
+    UINT dw = g_w, dh = g_h;   // the depth's size
+    ID3D12Resource* depthRes = g_depth[0][Cur(0)];
+    DXGI_FORMAT depthFmt = DXGI_FORMAT_R32_FLOAT;
+    bool grabbed = false;
+    if (!capLocal.valid || !depthRes || !g_map || GetTickCount64() - g_lastCapAt > 300) {
+        ID3D12Resource* gr = nullptr;
+        DXGI_FORMAT gf = DXGI_FORMAT_UNKNOWN;
+        unsigned gw = 0, gh = 0;
+        float t[4], nz = 0.f;
+        if (!depthgrab::Latest(&gr, &gf, &gw, &gh) || !camhook::MainViewCamera(t, &nz)) { ++g_rMisses; return false; }
+        dw = gw, dh = gh;
+        capLocal = Cap{};
+        memcpy(capLocal.cam.tan, t, sizeof(t));
+        capLocal.cam.nearZ = nz;
+        capLocal.cam.valid = capLocal.valid = true;
+        depthRes = gr;
+        depthFmt = gf;
+        grabbed = true;
+        static bool s_logged = false;
+        if (!s_logged) { s_logged = true; LOG("Reconstruction: depth from the scene depth buffer %u x %u (no upscaler depth this frame)", gw, gh); }
+    }
+    const Cap& cap = capLocal;
+    const LARGE_INTEGER t0 = [] { LARGE_INTEGER x; QueryPerformanceCounter(&x); return x; }();
+    // per-size textures. The key maps cover each eye's own (narrower) view at no more than the drawn view's texel density
+    // (a denser map would open one-texel cracks between the splatted texels).
+    const auto kUav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const float srcX = cap.cam.tan[1] - cap.cam.tan[0], srcY = cap.cam.tan[2] - cap.cam.tan[3];
+    float eyeX = 0, eyeY = 0;
+    for (int e = 0; e < 2; ++e) {
+        eyeX = (std::max)(eyeX, eyes[e].tan[1] - eyes[e].tan[0]);
+        eyeY = (std::max)(eyeY, eyes[e].tan[2] - eyes[e].tan[3]);
+    }
+    UINT mw = dw, mh = dh;
+    if (srcX > 0.01f && srcY > 0.01f && eyeX > 0.01f && eyeY > 0.01f) {
+        mw = (UINT)(std::min)((float)dw, (std::max)(64.f, floorf((float)dw * eyeX / srcX)));
+        mh = (UINT)(std::min)((float)dh, (std::max)(64.f, floorf((float)dh * eyeY / srcY)));
+        mw &= ~3u; mh &= ~3u;
+    }
+    if (g_rMapW != mw || g_rMapH != mh || !g_rMap[0]) {
+        for (int e = 0; e < 2; ++e) g_rMap[e] = Tex(mw, mh, DXGI_FORMAT_R32_UINT, kUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"cdvr recon key map");
+        g_rMapW = mw; g_rMapH = mh;
+        if (!g_rMap[0] || !g_rMap[1]) { g_rMap[0] = nullptr; ++g_rMisses; return false; }
+        LOG("Reconstruction: key maps %u x %u per eye (drawn view's depth %u x %u)", mw, mh, dw, dh);
+    }
+    const UINT tx = (mw + 31) / 32, ty = (mh + 31) / 32;   // 32 x 32 key tiles
+    if (g_rTilesX != tx || g_rTilesY != ty || !g_rTileB[0]) {
+        bool ok = true;
+        for (int e = 0; e < 2; ++e) {
+            for (int b = 0; b < 2; ++b) ok &= (g_rTileA[e][b] = Tex(tx, ty, DXGI_FORMAT_R32G32B32A32_FLOAT, kUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"cdvr recon tile offsets")) != nullptr;
+            ok &= (g_rTileB[e] = Tex(tx, ty, DXGI_FORMAT_R32G32B32A32_FLOAT, kUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"cdvr recon tile colour")) != nullptr;
+        }
+        g_rTilesX = tx; g_rTilesY = ty;
+        g_rTileFrames = 0;
+        if (!ok) { g_rTileB[0] = nullptr; ++g_rMisses; return false; }
+        LOG("Reconstruction: %u x %u infill tiles per eye (32 x 32 key cells)", tx, ty);
+    }
+    if (g_rOutW != outW || g_rOutH != outH || !g_rOut[0]) {
+        for (int e = 0; e < 2; ++e) {
+            g_rOut[e] = Tex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, kUav, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, e ? L"cdvr recon right eye" : L"cdvr recon left eye");
+            g_rTmp[e] = Tex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, kUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"cdvr recon resolved");
+        }
+        g_rOutW = outW; g_rOutH = outH;
+        if (!g_rOut[0] || !g_rOut[1] || !g_rTmp[0] || !g_rTmp[1]) { g_rOut[0] = nullptr; ++g_rMisses; return false; }
+        LOG("Reconstruction: eye images %u x %u", outW, outH);
+    }
+    // constants
+    ReconConstants c[2]{};
+    for (int k = 0; k < 2; ++k) {
+        ReconConstants& cc = c[k];
+        memcpy(cc.sTan, cap.cam.tan, 16);
+        for (int e = 0; e < 2; ++e) {
+            memcpy(cc.eTan[e], eyes[e].tan, 16);
+            for (int r = 0; r < 3; ++r)
+                for (int col = 0; col < 3; ++col) {
+                    cc.eR[e][r][col] = eyes[e].rot[r][col];   // eye -> source
+                    cc.eM[e][r][col] = eyes[e].rot[col][r];   // source -> eye (transpose)
+                }
+            for (int i = 0; i < 3; ++i) cc.eOff[e][i] = eyes[e].off[i];
+        }
+        cc.misc[0] = cap.cam.nearZ;
+        cc.misc[1] = (float)mw;
+        cc.misc[2] = (float)mh;
+        cc.misc[3] = rp.nearLimit;
+        cc.misc2[0] = (float)(std::max)(4, (int)lroundf((float)rp.reach * (float)mw / 1920.f));
+        cc.misc2[1] = (float)rp.debug;
+        cc.misc2[2] = rp.soft;
+        cc.misc2[3] = (float)k;
+        cc.misc3[0] = (float)rp.guard;
+        cc.misc3[1] = (float)dw;
+        cc.misc3[2] = (float)dh;
+        cc.misc3[3] = rp.detail;
+        cc.misc4[0] = (float)tx;
+        cc.misc4[1] = (float)ty;
+        cc.misc4[2] = (float)(g_rBuilds.load() & 0xFFFF);
+        cc.misc4[3] = g_rTileFrames > 0 ? 1.f : 0.f;
+    }
+    const int tc = g_rTileCur, tp = tc ^ 1;
+    g_rTileCur = tp;   // next frame reads this frame's as "last"
+    ++g_rTileFrames;
+    const int f = g_frame;
+    g_frame = (g_frame + 1) % 3;
+    if (g_fence->GetCompletedValue() < g_allocFence[f]) {
+        g_fence->SetEventOnCompletion(g_allocFence[f], g_event);
+        WaitForSingleObject(g_event, 1000);
+    }
+    g_alloc[f]->Reset();
+    g_list->Reset(g_alloc[f], nullptr);
+    ID3D12GraphicsCommandList* l = g_list;
+    // descriptors: table k = (t0 colour, t1 depth, t2 resolved k; u0 map 0, u1 map 1, u2 resolved k, u3 out k,
+    // u4 tileA[k][cur], u5 tileB[k], u6 tileA[k][prev])
+    for (int k = 0; k < 2; ++k) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = g_rHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)k * kRTable * g_inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels = 1;
+        sd.Format = colorFmt;
+        g_dev->CreateShaderResourceView(srcColor, &sd, h);
+        h.ptr += g_inc;
+        sd.Format = depthFmt;
+        g_dev->CreateShaderResourceView(depthRes, &sd, h);
+        h.ptr += g_inc;
+        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g_dev->CreateShaderResourceView(g_rTmp[k], &sd, h);
+        h.ptr += g_inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        g_dev->CreateUnorderedAccessView(g_rMap[0], nullptr, &ud, h);
+        h.ptr += g_inc;
+        g_dev->CreateUnorderedAccessView(g_rMap[1], nullptr, &ud, h);
+        h.ptr += g_inc;
+        ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g_dev->CreateUnorderedAccessView(g_rTmp[k], nullptr, &ud, h);
+        h.ptr += g_inc;
+        g_dev->CreateUnorderedAccessView(g_rOut[k], nullptr, &ud, h);
+        h.ptr += g_inc;
+        ud.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        g_dev->CreateUnorderedAccessView(g_rTileA[k][tc], nullptr, &ud, h);
+        h.ptr += g_inc;
+        g_dev->CreateUnorderedAccessView(g_rTileB[k], nullptr, &ud, h);
+        h.ptr += g_inc;
+        g_dev->CreateUnorderedAccessView(g_rTileA[k][tp], nullptr, &ud, h);
+    }
+    const auto kPs = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kAll = kPs | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    Barrier(l, srcColor, kPs, kAll);
+    if (grabbed) Barrier(l, depthRes, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12DescriptorHeap* heaps[] = {g_rHeap};
+    l->SetDescriptorHeaps(1, heaps);
+    l->SetComputeRootSignature(g_rRoot);
+    UINT64 cbAddr[2];
+    for (int k = 0; k < 2; ++k) {
+        const UINT slot = g_cbNext++ % kCbSlots;
+        static_assert(sizeof(ReconConstants) <= kCbSlot, "recon constants");
+        memcpy(g_cbMapped + (size_t)slot * kCbSlot, &c[k], sizeof(ReconConstants));
+        cbAddr[k] = g_cb->GetGPUVirtualAddress() + (UINT64)slot * kCbSlot;
+    }
+    auto table = [&](int k) {
+        D3D12_GPU_DESCRIPTOR_HANDLE t = g_rHeap->GetGPUDescriptorHandleForHeapStart();
+        t.ptr += (UINT64)k * kRTable * g_inc;
+        return t;
+    };
+    D3D12_RESOURCE_BARRIER uav[2]{};
+    for (auto& u : uav) u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav[0].UAV.pResource = g_rMap[0];
+    uav[1].UAV.pResource = g_rMap[1];
+    l->SetComputeRootConstantBufferView(0, cbAddr[0]);
+    l->SetComputeRootDescriptorTable(1, table(0));
+    l->SetPipelineState(g_rClear);
+    l->Dispatch((mw + 15) / 16, (mh + 15) / 16, 1);
+    l->ResourceBarrier(2, uav);
+    l->SetPipelineState(g_rForward);
+    l->Dispatch((dw + 15) / 16, (dh + 7) / 8, 1);
+    l->ResourceBarrier(2, uav);
+    for (int k = 0; k < 2; ++k) {
+        l->SetComputeRootConstantBufferView(0, cbAddr[k]);
+        l->SetComputeRootDescriptorTable(1, table(k));
+        // tiles: one 128-thread group per 32 x 32 key tile (offset + colour correction; last frame's kept if close)
+        l->SetPipelineState(g_rTiles);
+        l->Dispatch(tx, ty, 1);
+        D3D12_RESOURCE_BARRIER tb[2]{};
+        for (auto& u : tb) u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        tb[0].UAV.pResource = g_rTileA[k][tc];
+        tb[1].UAV.pResource = g_rTileB[k];
+        l->ResourceBarrier(2, tb);
+        // resolve: the eye image + the blend input
+        Barrier(l, g_rOut[k], kPs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        l->SetPipelineState(g_rResolve);
+        l->Dispatch((outW + 15) / 16, (outH + 7) / 8, 1);
+        // blend band: reads the resolved image, writes the eye image near gaps only
+        Barrier(l, g_rTmp[k], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_BARRIER ob{};
+        ob.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ob.UAV.pResource = g_rOut[k];
+        l->ResourceBarrier(1, &ob);
+        if (rp.soft > 0.01f) {
+            l->SetPipelineState(g_rBlend);
+            l->Dispatch((outW + 15) / 16, (outH + 7) / 8, 1);
+        }
+        Barrier(l, g_rTmp[k], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Barrier(l, g_rOut[k], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kPs);
+    }
+    Barrier(l, srcColor, kAll, kPs);
+    if (grabbed) Barrier(l, depthRes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    l->Close();
+    ID3D12CommandList* lists[] = {l};
+    g_queue->ExecuteCommandLists(1, lists);
+    g_queue->Signal(g_fence, ++g_fenceValue);
+    g_allocFence[f] = g_fenceValue;
+    out[0] = g_rOut[0];
+    out[1] = g_rOut[1];
+    LARGE_INTEGER t1, fq;
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    g_rCpuMs = g_rCpuMs * 0.98 + 0.02 * (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    const long n = ++g_rBuilds;
+    if (n == 1 || n % 3000 == 0)
+        LOG("Reconstruction: %ld frames rebuilt (%ld without a fresh centre view), centre view %u x %u near %.3f tan %.3f %.3f %.3f %.3f, "
+            "eye offsets %.4f / %.4f, CPU %.2f ms",
+            n, g_rMisses.load(), dw, dh, cap.cam.nearZ, cap.cam.tan[0], cap.cam.tan[1], cap.cam.tan[2], cap.cam.tan[3],
+            eyes[0].off[0], eyes[1].off[0], g_rCpuMs);
+    return true;
+}
+
+const char* ReconStatus() {
+    static char buf[96];
+    snprintf(buf, sizeof(buf), "recon %ld frames, %ld misses", g_rBuilds.load(), g_rMisses.load());
+    return buf;
 }
 
 void RequestDump(int eye) { g_dumpReq = 1 + (eye & 1); }

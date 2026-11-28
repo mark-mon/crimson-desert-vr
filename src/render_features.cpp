@@ -82,7 +82,8 @@ void Install() {
     const uintptr_t mod = (uintptr_t)GetModuleHandleW(nullptr);
     // constructor tail: mov [rcx+28h],rcx; mov [rcx+30h],rdx; mov [rcx+38h],r8; mov rax,[rdx+0A0h]; mov [rcx+40h],rax;
     // mov [rcx+48h],r12; call Register
-    auto hits = camhook::FindPattern("48 89 49 28 48 89 51 30 4C 89 41 38 48 8B 82 A0 00 00 00 48 89 41 40 4C 89 61 48 E8");
+    auto hits = camhook::FindPatternAny({"48 89 49 28 48 89 51 30 4C 89 41 38 48 8B 82 A0 00 00 00 48 89 41 40 4C 89 61 48 E8",
+                                         "48 89 49 ?? 48 89 51 ?? 4C 89 41 ?? 48 8B 82 ?? ?? 00 00 48 89 41 ?? 4C 89 61 ?? E8"}, "render feature switches");
     if (hits.size() != 1) { LOG("Render features: debug component constructor NOT FOUND (%zu)", hits.size()); return; }
     const uintptr_t h = hits[0];
     uint8_t pre[10];

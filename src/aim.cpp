@@ -15,6 +15,9 @@
 #include "vrkit_input.h"
 #include "xr_screen.h"
 #include "camhook.h"
+#include "fp.h"
+#include "rawinput_hook.h"
+#include "vrkit_menu_core.h"
 
 namespace aim {
 namespace {
@@ -52,6 +55,9 @@ void Cam(float yaw, float pitch, float m[3][3]) {
 }
 
 enum State { kIdle, kAim, kReturn };
+// Decoupled pitch: the render reference never takes the game camera's pitch (only yaw); the view pitch is the head's
+bool Decoupled();
+inline float RefPitch(float gp) { return Decoupled() ? 0.f : gp; }
 State g_state = kIdle;
 float g_dyFixed = 0.f;              // yaw the game camera was turned by earlier aiming (kept)
 float g_refYaw = 0, g_refPitch = 0; // render reference while aiming / returning
@@ -142,7 +148,7 @@ bool DetectAim(float fov) {
 void UpdateD() {
     // render camera reference: idle (game yaw - kept offset, game pitch), aiming (fixed reference), returning
     // (game yaw - kept offset, reference pitch while the game pitch is steered back)
-    float ry = Wrap(g_gy - g_dyFixed), rp = g_gp;
+    float ry = Wrap(g_gy - g_dyFixed), rp = RefPitch(g_gp);
     if (g_state == kAim) ry = g_refYaw, rp = g_refPitch;
     else if (g_state == kReturn) ry = g_yawFolded ? ry : g_refYaw, rp = g_refPitch;
     float g[3][3], r[3][3], gt[3][3];
@@ -151,6 +157,93 @@ void UpdateD() {
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) gt[i][j] = g[j][i];
     Mul(gt, r, g_D);
+}
+
+
+// ---- CDVR 1.1 head steering (first person / combat) --------------------------------------------------------------
+bool g_steering = false;              // this aim phase is steering (not the bow)
+bool g_steerNow = false;
+int g_lastDevice = 0;                 // 1 pad stick, 2 mouse
+float g_degPerCount = 0.f;            // learned mouse sensitivity (deg of game camera yaw per count)
+float g_sentX = 0, g_sentY = 0;       // counts sent recently (decaying) / the camera's response to them
+float g_respX = 0;
+float g_prevGyOut = 0;
+bool g_havePrevOut = false;
+
+bool DetectAimRaw() { return xr::CrosshairVisible(); }   // the bow's crosshair: the bow path takes over
+
+bool UserTurning() {
+    const DWORD now = GetTickCount();
+    const unsigned long rs = vrkit::input::LastRightStick();
+    return rawinput::MsSinceUserMouseMove() < 120 || (rs && now - rs < 120);
+}
+
+bool SteerWanted(bool* pitch) {
+    const auto& c = vr::g_config;
+    *pitch = false;
+    if (vrkit::menu::core::IsOpen() || camhook::ScriptedCamera()) return false;
+    const bool fpOn = c.headAimFirstPerson && fp::Active();
+    bool combat = false;
+    if (c.headAimCombat) {
+        const DWORD now = GetTickCount();
+        const unsigned long pa = vrkit::input::LastPadAttack();
+        const long holdMs = (long)(c.headAimCombatHold * 1000.f);
+        combat = rawinput::MsSinceMouseAttack() < holdMs || (pa && (long)(now - pa) < holdMs);
+    }
+    *pitch = fpOn || (combat && c.headAimCombatPitch);
+    return fpOn || combat;
+}
+
+// The steering output: the pad's right stick (closed loop with the stick's dead zone) or relative mouse counts
+// (the sensitivity is learned from how far the game camera turned per count sent)
+void Output(float ey, float ep, float iy, float ip, bool active) {
+    const auto& c = vr::g_config;
+    int dev = c.headAimDevice;
+    if (dev == 0) {   // auto: the device the player used last (pad within 10 s and more recently than the mouse)
+        const DWORD now = GetTickCount();
+        const unsigned long pad = vrkit::input::LastPadActivity();
+        LASTINPUTINFO li{sizeof(li)};
+        const DWORD kbm = GetLastInputInfo(&li) ? li.dwTime : 0;
+        dev = (pad && now - pad < 10000 && (int)(kbm - pad) < 2000) || !g_steering ? 1 : 2;
+    }
+    if (vrkit::menu::core::IsOpen()) active = false;   // the panel is open: nothing is injected (pad or mouse)
+    short rx = 0, ry = 0;
+    if (active && dev == 1) {
+        rx = Stick(ey, iy, c.headAimSignX);
+        ry = Stick(ep, ip, c.headAimSignY);
+    }
+    if (rx != g_lastRx || ry != g_lastRy) vrkit::input::AddRightStick(rx, ry);
+    g_lastRx = rx, g_lastRy = ry;
+    // mouse: learn deg per count from the response to what was sent (only while the player is not moving the mouse)
+    if (g_degPerCount <= 0.f) g_degPerCount = c.headAimMouseDegPerCount;
+    if (g_havePrevOut && g_lastDevice == 2 && fabsf(g_sentX) > 20.f) {
+        g_respX += Wrap(g_gy - g_prevGyOut);
+        if (fabsf(g_sentX) > 120.f) {
+            const float est = g_respX / g_sentX * c.headAimSignX;
+            if (est > 0.0005f && est < 2.f) g_degPerCount += (est - g_degPerCount) * 0.25f;
+            g_sentX = g_respX = 0;
+        }
+    }
+    g_prevGyOut = g_gy;
+    g_havePrevOut = true;
+    if (active && dev == 2) {
+        const float rate = c.headAimSteerRate;
+        auto counts = [&](float e) {
+            if (fabsf(e) < c.headAimDeadzoneDeg) return 0;
+            float v = e * rate / g_degPerCount;
+            v = std::fmax(-400.f, std::fmin(400.f, v));
+            return (int)lroundf(v);
+        };
+        const int mx = (int)(counts(ey) * c.headAimSignX), my = (int)(-counts(ep) * c.headAimSignY);   // mouse up = negative y
+        if (mx || my) {
+            rawinput::InjectMouseMove(mx, my);
+            g_sentX = g_sentX * 0.9f + (float)mx;
+            g_respX *= 0.9f;
+        }
+    } else {
+        g_sentX = g_respX = 0;
+    }
+    g_lastDevice = active ? dev : 0;
 }
 
 // Precision aim (user: Ctrl while the bow is drawn turns the aim assist off): one Ctrl press shortly after aiming starts
@@ -166,33 +259,40 @@ void SendCtrl() {
     SendInput(1, &in[1], sizeof(INPUT));
 }
 
+// cutscene / scripted cameras keep their own pitch (they are filmed that way)
+bool Decoupled() { return vr::g_config.decoupledPitch && !camhook::ScriptedCamera(); }
+
 }  // namespace
 
 void OnGameCamera(float yawDeg, float pitchDeg, float fovYDeg) {
     const auto& c = vr::g_config;
+    // HeadInCamera: the render view already carries the head through the camera node, so the game's own camera
+    // (before the head) is taken from the node hook; otherwise from the view (which is the game camera here)
+    const bool node = camhook::HeadInCameraActive();
+    {
+        float ny = 0, np = 0;
+        if (node && camhook::NodeGameCamera(&ny, &np)) yawDeg = ny, pitchDeg = np;
+    }
+    const float prevGy = g_gy, prevGp = g_gp;
+    const bool hadCam = g_haveCam;
     g_gy = yawDeg;
     g_gp = pitchDeg;
     g_haveCam = true;
-    // HeadInCamera: the game camera itself follows the head (camhook) - no stick steering, no render offset; only the
-    // precision-aim press when the crosshair appears is kept.
-    const bool node = camhook::HeadInCameraActive();
-    const bool enabled = c.headAim && stereo_render::NativeActive();
+    const bool modeOk = c.vrOutput && c.vrMode >= 1 && c.vrMode != 3;
+    const bool enabled = c.headAim && modeOk;
+    bool steerPitch = false;
+    const bool steer = enabled && SteerWanted(&steerPitch);
+    g_steerNow = steer;
     if (node) {
-        // Precision aim (test 055): L3 TOGGLES it and the state persists between draws (first draw -> FOV 35,
-        // second draw with another press -> back to the normal 45). So press only when the drawn bow is NOT already
-        // in precision aim: 0.5 s after the crosshair appears, game FOV above 40 -> press once; check again 0.6 s later.
-        // user 2026-11-23: the pad L3 press did not engage it and the aim dropped ~0.45 s later (the game switches to
-        // gamepad input when a pad press arrives while aiming with the keyboard). So the key follows the input device
-        // the player uses: a real pad used within the last 10 s and more recently than the keyboard / mouse -> L3,
-        // otherwise left Ctrl as a scan-code key (raw input). The check 0.6 s later no longer needs the crosshair.
+        // bow with the head in the camera node: only the precision-aim press (no steering needed, the node aims)
         static bool s_was = false;
         static ULONGLONG s_check = 0;
         static int s_step = 0, s_tries = 0;
         static ULONGLONG s_settleUntil = 0;
         const bool aiming = enabled && DetectAim(fovYDeg);
         g_aimingNow.store(aiming, std::memory_order_relaxed);
-        if (aiming && !s_was && c.headAimPrecision && !s_step) s_check = GetTickCount64() + 500, s_step = 1, s_tries = 0, g_state = kAim, s_settleUntil = GetTickCount64() + 2000;
-        if (!aiming && s_step != 2) g_state = kIdle, s_step = 0;
+        if (aiming && !s_was && c.headAimPrecision && !s_step) s_check = GetTickCount64() + 500, s_step = 1, s_tries = 0, s_settleUntil = GetTickCount64() + 2000;
+        if (!aiming && s_step != 2) s_step = 0;
         s_was = aiming;
         if (s_step && GetTickCount64() >= s_check) {
             // user log Nov 23 (build 15): presses at aim FOV 44.5 (the zoom still coming in) were ignored; test 095:
@@ -225,59 +325,62 @@ void OnGameCamera(float yawDeg, float pitchDeg, float fovYDeg) {
                 s_settleUntil = 0;
             }
         }
-        if (g_lastRx || g_lastRy) vrkit::input::AddRightStick(0, 0), g_lastRx = g_lastRy = 0;
-        g_dyFixed = 0;
-        const float I[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-        memcpy(g_D, I, sizeof(I));
-        return;
+        if (!steer && g_state == kIdle) {   // nothing to steer: the node carries the head, the game camera stays
+            Output(0, 0, 0, 0, false);
+            if (!c.headAim) g_dyFixed = 0;
+            UpdateD();
+            return;
+        }
     }
-    const bool want = enabled && DetectAim(fovYDeg);
+    const bool want = enabled && (steer || (!node && DetectAim(fovYDeg)));
     if (want && g_state != kAim) {
         g_refYaw = (g_state == kReturn && !g_yawFolded) ? g_refYaw : Wrap(g_gy - g_dyFixed);
-        g_refPitch = (g_state == kReturn) ? g_refPitch : g_gp;
+        g_refPitch = (g_state == kReturn) ? g_refPitch : RefPitch(g_gp);
         g_yawFolded = true;
         g_state = kAim;
+        g_steering = steer;
         g_iy = g_ip = 0;
         ++g_aims;
-        LOG("Head aim: on (game camera yaw %.1f pitch %.1f fov %.1f, base fov %.1f)", g_gy, g_gp, fovYDeg, g_fovBase);
-        if (c.headAimPrecision && g_force.load() < 0) g_ctrlAt = GetTickCount64() + 200;
+        LOG("Head aim: %s on (game camera yaw %.1f pitch %.1f fov %.1f)", steer ? "steering" : "bow aim", g_gy, g_gp, fovYDeg);
+        if (c.headAimPrecision && !steer && g_force.load() < 0) g_ctrlAt = GetTickCount64() + 200;
     } else if (!want && g_state == kAim) {
         g_state = kReturn;
         g_yawFolded = false;
         g_returnStart = GetTickCount64();
         LOG("Head aim: off (game camera %.1f deg yaw, %.1f pitch from the view; waiting for it to settle)", Wrap(g_gy - g_refYaw), Wrap(g_gp - g_refPitch));
     }
+    if (g_state == kAim) g_steering = steer && !DetectAimRaw();
     if (g_ctrlAt && GetTickCount64() >= g_ctrlAt) {
         g_ctrlAt = 0;
         if (g_state == kAim) {
-            // user Nov 22: the Ctrl key from SendInput did nothing; the pad's left stick press (L3) does the same
             vrkit::input::Inject(0x0040 /* XINPUT_GAMEPAD_LEFT_THUMB */, 120);
             LOG("Head aim: L3 pressed on the pad (precision aim, no aim assist)");
         }
     }
-    short rx = 0, ry = 0;
+    float ey = 0, ep = 0;
+    bool active = false;
     if (g_state == kAim) {
+        // steering (first person / combat): the player's own turning moves the reference with it, so the mouse and
+        // the right stick keep working; while the player turns, nothing is injected
+        const bool userTurning = g_steering && hadCam && UserTurning();
+        if (userTurning) {
+            g_refYaw = Wrap(g_refYaw + Wrap(g_gy - prevGy));
+            if (!Decoupled()) g_refPitch += g_gp - prevGp;
+            g_iy = g_ip = 0;
+        }
         float hf[3];
-        if (HeadForward(hf)) {
+        if (!userTurning && HeadForward(hf)) {
             float rm[3][3], w[3];
             Cam(g_refYaw, g_refPitch, rm);
             for (int i = 0; i < 3; ++i) w[i] = rm[i][0] * hf[0] + rm[i][1] * hf[1] + rm[i][2] * hf[2];
-            const float ty = atan2f(w[0], w[2]) / kDeg, tp = asinf(w[1] < -1 ? -1 : w[1] > 1 ? 1 : w[1]) / kDeg;
-            g_lastErrY = Wrap(ty - g_gy);
-            g_lastErrP = tp - g_gp;
-            static ULONGLONG s_t = 0;
-            const ULONGLONG now = GetTickCount64();
-            const float dt = s_t ? (float)(now - s_t) * 0.001f : 0.f;
-            s_t = now;
-            auto integ = [&](float& i, float e) {
-                if (fabsf(e) < c.headAimDeadzoneDeg || dt > 0.1f) i = 0;
-                else i = std::fmax(-20.f, std::fmin(20.f, i + e * dt));
-            };
-            integ(g_iy, g_lastErrY);
-            integ(g_ip, g_lastErrP);
-            rx = Stick(g_lastErrY, g_iy, c.headAimSignX);
-            ry = Stick(g_lastErrP, g_ip, c.headAimSignY);
+            float ty = atan2f(w[0], w[2]) / kDeg, tp = asinf(w[1] < -1 ? -1 : w[1] > 1 ? 1 : w[1]) / kDeg;
+            if (tp > 75.f) tp = 75.f;
+            if (tp < -75.f) tp = -75.f;
+            ey = Wrap(ty - g_gy);
+            ep = (g_steering && !steerPitch) ? 0.f : tp - g_gp;
+            active = true;
         }
+        g_lastErrY = ey, g_lastErrP = ep;
     } else if (g_state == kReturn) {
         // test 053: when the bow goes down the game itself swings its camera back to where it was before aiming.
         // The render reference stays fixed while that happens (no view jump); after 0.8 s the yaw difference left
@@ -290,29 +393,74 @@ void OnGameCamera(float yawDeg, float pitchDeg, float fovYDeg) {
             g_yawFolded = true;
             LOG("Head aim: settled after aiming (game camera %.1f deg from the view in yaw, %.1f in pitch)", g_dyFixed, -g_lastErrP);
         }
-        if (g_yawFolded) ry = Stick(g_lastErrP, 0.f, c.headAimSignY);
+        if (Decoupled()) g_lastErrP = 0.f;   // decoupled pitch: the game camera's pitch is left where the player put it
+        if (g_yawFolded) ep = g_lastErrP, active = ep != 0.f;
         if ((g_yawFolded && fabsf(g_lastErrP) < 0.5f) || t > 2000 || !enabled) {
             if (!g_yawFolded) g_dyFixed = Wrap(g_gy - g_refYaw);
             g_yawFolded = true;
             g_state = kIdle;
-            ry = 0;
+            active = false;
         }
     }
-    if (!enabled && g_state != kIdle) g_state = kIdle;
-    if (rx != g_lastRx || ry != g_lastRy) vrkit::input::AddRightStick(rx, ry);
-    g_lastRx = rx, g_lastRy = ry;
+    if (!enabled && g_state != kIdle) g_state = kIdle, active = false;
+    {
+        static ULONGLONG s_t = 0;
+        const ULONGLONG now = GetTickCount64();
+        const float dt = s_t ? (float)(now - s_t) * 0.001f : 0.f;
+        s_t = now;
+        auto integ = [&](float& i, float e) {
+            if (!active || fabsf(e) < c.headAimDeadzoneDeg || dt > 0.1f) i = 0;
+            else i = std::fmax(-20.f, std::fmin(20.f, i + e * dt));
+        };
+        integ(g_iy, ey);
+        integ(g_ip, ep);
+    }
+    Output(ey, ep, g_iy, g_ip, active);
     if (!c.headAim) g_dyFixed = 0;
     UpdateD();
     static ULONGLONG s_log = 0;
-    if (g_state == kAim && GetTickCount64() - s_log > 500) {
+    if (g_state == kAim && GetTickCount64() - s_log > 1000) {
         s_log = GetTickCount64();
-        LOG("Head aim: error yaw %.2f pitch %.2f -> stick %d %d (game %.1f %.1f)", g_lastErrY, g_lastErrP, rx, ry, g_gy, g_gp);
+        LOG("Head aim: %s error yaw %.2f pitch %.2f via %s (game %.1f %.1f)", g_steering ? "steering" : "bow", ey, ep,
+            g_lastDevice == 2 ? "mouse" : "pad stick", g_gy, g_gp);
     }
 }
 
 void RenderOffset(float D[3][3]) { memcpy(D, g_D, sizeof(g_D)); }
 
-bool Active() { return g_state == kAim && !camhook::HeadInCameraActive(); }
+// D as a quaternion (x y z w, the same axes as the game camera's local frame) for the camera node
+void RenderOffsetQuat(float q[4]) {
+    const float (&m)[3][3] = g_D;
+    const float tr = m[0][0] + m[1][1] + m[2][2];
+    if (tr > 0.f) {
+        const float s = sqrtf(tr + 1.f) * 2.f;
+        q[3] = 0.25f * s; q[0] = (m[2][1] - m[1][2]) / s; q[1] = (m[0][2] - m[2][0]) / s; q[2] = (m[1][0] - m[0][1]) / s;
+    } else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
+        const float s = sqrtf(1.f + m[0][0] - m[1][1] - m[2][2]) * 2.f;
+        q[3] = (m[2][1] - m[1][2]) / s; q[0] = 0.25f * s; q[1] = (m[0][1] + m[1][0]) / s; q[2] = (m[0][2] + m[2][0]) / s;
+    } else if (m[1][1] > m[2][2]) {
+        const float s = sqrtf(1.f + m[1][1] - m[0][0] - m[2][2]) * 2.f;
+        q[3] = (m[0][2] - m[2][0]) / s; q[0] = (m[0][1] + m[1][0]) / s; q[1] = 0.25f * s; q[2] = (m[1][2] + m[2][1]) / s;
+    } else {
+        const float s = sqrtf(1.f + m[2][2] - m[0][0] - m[1][1]) * 2.f;
+        q[3] = (m[1][0] - m[0][1]) / s; q[0] = (m[0][2] + m[2][0]) / s; q[1] = (m[1][2] + m[2][1]) / s; q[2] = 0.25f * s;
+    }
+}
+bool RenderOffsetIdentity() { return fabsf(g_D[0][0] - 1.f) < 1e-6f && fabsf(g_D[1][1] - 1.f) < 1e-6f && fabsf(g_D[2][2] - 1.f) < 1e-6f; }
+bool Steering() { return g_state == kAim && g_steering; }
+
+// Camera node (game thread, CameraApply): the render reference for the game camera of THIS call (gy / gp measured
+// from its own orientation), the same rule as UpdateD - so the node never uses a one-frame-old offset while the
+// steering turns the camera. false: no offset (the node uses the game camera itself).
+bool NodeReference(float gy, float gp, float* ry, float* rp) {
+    float y = Wrap(gy - g_dyFixed), p = RefPitch(gp);
+    if (g_state == kAim) y = g_refYaw, p = g_refPitch;
+    else if (g_state == kReturn) y = g_yawFolded ? y : g_refYaw, p = g_refPitch;
+    *ry = y, *rp = p;
+    return fabsf(Wrap(y - gy)) > 1e-3f || fabsf(p - gp) > 1e-3f;
+}
+
+bool Active() { return g_state == kAim && (!camhook::HeadInCameraActive() || g_steering); }
 
 bool HudAimLock() {
     const int t = vr::g_config.headAimTrigger;
@@ -322,7 +470,7 @@ bool HudAimLock() {
 }
 
 const char* Status() {
-    snprintf(g_status, sizeof(g_status), "%s%s, %ld aims, yaw kept %.1f", !vr::g_config.headAim ? "off" : g_state == kAim ? "AIMING" : g_state == kReturn ? "returning" : "ready",
+    snprintf(g_status, sizeof(g_status), "%s%s, %ld aims, yaw kept %.1f", !vr::g_config.headAim ? "off" : g_state == kAim ? (g_steering ? "STEERING" : "AIMING") : g_state == kReturn ? "returning" : g_steerNow ? "steering" : "ready",
              g_force.load() >= 0 ? " (forced)" : "", g_aims.load(), g_dyFixed);
     return g_status;
 }

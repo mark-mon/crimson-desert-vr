@@ -1,4 +1,5 @@
 #include "dxgi_hooks.h"
+#include "framelimit.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -101,7 +102,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* sc, UINT sync, UIN
         }
     }
     ui_probe::OwnWork(true);
-    if (t_presentDepth++ == 0 && !(flags & DXGI_PRESENT_TEST)) { ui_probe::OnPresent(sc); frame_probe::OnPresent(); gpu_retire::OnPresent(); render_size::OnPresent(); mem_scan::OnPresent(); watch::OnPresent(); hud::BeforeVr(); if (vr::g_config.vrOutput) xr::OnPresent(sc); hud::AfterVr(sc); }
+    if (t_presentDepth++ == 0 && !(flags & DXGI_PRESENT_TEST)) { framelimit::BeforePresent(); ui_probe::OnPresent(sc); frame_probe::OnPresent(); gpu_retire::OnPresent(); render_size::OnPresent(); mem_scan::OnPresent(); watch::OnPresent(); hud::BeforeVr(); if (vr::g_config.vrOutput) xr::OnPresent(sc); hud::AfterVr(sc); }
     const bool outer = t_presentDepth == 1 && !(flags & DXGI_PRESENT_TEST);
     if (outer) stereo_render::OnPresentBegin();
     ui_probe::OwnWork(false);
@@ -127,7 +128,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present1(IDXGISwapChain1* sc, UINT sync, U
         }
     }
     ui_probe::OwnWork(true);
-    if (t_presentDepth++ == 0 && !(flags & DXGI_PRESENT_TEST)) { ui_probe::OnPresent(sc); frame_probe::OnPresent(); gpu_retire::OnPresent(); render_size::OnPresent(); mem_scan::OnPresent(); watch::OnPresent(); hud::BeforeVr(); if (vr::g_config.vrOutput) xr::OnPresent(sc); hud::AfterVr(sc); }
+    if (t_presentDepth++ == 0 && !(flags & DXGI_PRESENT_TEST)) { framelimit::BeforePresent(); ui_probe::OnPresent(sc); frame_probe::OnPresent(); gpu_retire::OnPresent(); render_size::OnPresent(); mem_scan::OnPresent(); watch::OnPresent(); hud::BeforeVr(); if (vr::g_config.vrOutput) xr::OnPresent(sc); hud::AfterVr(sc); }
     const bool outer = t_presentDepth == 1 && !(flags & DXGI_PRESENT_TEST);
     if (outer) stereo_render::OnPresentBegin();
     ui_probe::OwnWork(false);

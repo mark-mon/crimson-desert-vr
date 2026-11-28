@@ -29,7 +29,9 @@ bool UpdateInput();
 // Build this frame's menu (ImGui::NewFrame ... ImGui::Render). Call after the backend's NewFrame.
 void BuildFrame();
 bool IsOpen();
+bool IsCapturing();   // a hotkey row is waiting for a key / button (the host keeps its hotkeys quiet)
 void SetOpen(bool open);
+void SetBackgroundAlpha(float a);   // panel opacity, live
 } // namespace core
 
 } } // namespace vrkit::menu

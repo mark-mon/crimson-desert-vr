@@ -28,6 +28,7 @@ struct UsedSample {
     bool valid = false;
     Pose abs;
     float tanHalfV = 1, tanHalfH = 1;  // symmetric field of view the game rendered with
+    float tanL = 0, tanR = 0, tanU = 0, tanD = 0;  // CDVR 1.3.1: the asymmetric frustum it rendered with (0 = symmetric)
     uint64_t presentTag = 0;           // present count when the camera was updated
     int eye = -1;                      // -1 = mono (both eyes), 0 = left, 1 = right
     uint32_t serial = 0;               // camera updates of this eye so far (pairs a render with its present: warp.cpp)

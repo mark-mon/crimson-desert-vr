@@ -60,6 +60,22 @@ struct Config {
     float headAimDeadzoneDeg = 0.4f;
     float headAimSignX = 1.f, headAimSignY = 1.f;
     float headAimFovDrop = 0.04f;
+    // CDVR 1.1 head steering: the game camera (so the character, the weapon swing, the bow and the movement direction)
+    // is turned towards where the head looks - optional, in first person and / or in combat
+    bool reconSceneDepth = true;      // CDVR 1.3.1: Recon without DLSS / FSR: copy the scene depth before the game clears it
+    bool asymmetricEyes = true;       // CDVR 1.3.1: Native renders each eye's own off-centre frustum (the headset's size)
+    bool fpBuiltIn = true;            // CDVR 1.3: the game's camera presets get first-person zoom level 0 in memory (no preset mod)
+    int fpBone = 0;                   // 0 face (B_face_com, TrueFirstPerson), 1 head (Bip01 Head)
+    bool fpHideHead = true;           // cut the head mesh in front of the camera (MeshCutOffset -0.06)
+    bool decoupledPitch = true;       // CDVR 1.2.1: the game camera's pitch (mouse / right stick up-down) does not tilt the VR view;
+                                      // the view's pitch is your head's (the game camera keeps its own for the game)
+    bool headAimFirstPerson = false;  // first person: always (yaw and pitch)
+    bool headAimCombat = false;       // combat: while fighting (an attack input in the last HeadAimCombatHold seconds), yaw only
+    float headAimCombatHold = 5.f;    // seconds after the last attack input
+    bool headAimCombatPitch = false;  // combat steering also follows the head's pitch
+    int headAimDevice = 0;            // steering through 0 auto (the device used last), 1 pad right stick, 2 mouse
+    float headAimMouseDegPerCount = 0.05f;  // starting estimate (learned while steering)
+    float headAimSteerRate = 0.35f;   // fraction of the error corrected per frame (mouse steering)
     bool headAimPrecision = false;   // REMOVED (user Nov 26: interfered, no benefit) - always off, config key ignored  // CDVR: Streamline constants get this eye's own previous camera (native stereo)  // CDVR: 0 = the game's choice, else Streamline DLSSMode (1 Performance, 2 Balanced, 3 Quality, 4 Ultra Performance, 6 DLAA)
     float lumaSharpen = 0.f;
     float textureLodBias = 0.f;
@@ -122,8 +138,42 @@ struct Config {
     float menuOffsetY = -0.05f;  // meters up (+) / down (-) from eye level
     int menuAnchor = 0;          // 0 = World (stays where it opened), 1 = Head (follows the headset)
 
-    // Keyboard virtual-key code used to recenter the screen (default F8 = 0x77)
-    int recenterKey = 0x77;
+    // Keyboard virtual-key code used to recenter the screen (legacy single key; the Hotkeys tab binds recenter now).
+    // 0 = only the Hotkeys tab's bindings.
+    int recenterKey = 0;
+
+    // ---- CDVR 1.1: Camera tab
+    // Third-person camera repositioning: metres along the game camera's own axes (right, up, forward), applied to the
+    // camera node (render view, aim ray, culling) - live, gameplay camera only (cutscene cameras are left alone).
+    float camOffsetX = 0.f, camOffsetY = 0.f, camOffsetZ = 0.f;
+    float offsetStepCm = 5.f;       // panel step for the offset sliders (cm per press)
+    // First person: the camera at the character's head. The head position comes from the game itself: the first-person
+    // camera presets (bundled data pack, "Bip01 Head" pivot on zoom level 0) - the mod zooms the game camera all the
+    // way in (End / panel) and back out, keeps it there, and filters / offsets the eye.
+    bool firstPerson = false;
+    float fpOffsetX = 0.f, fpOffsetY = 0.f, fpOffsetZ = 0.35f;  // 1.3.2: Z (FpEyeForward) 0.35 m forward by default  // eye fine-tune (m) in first person, camera axes
+    float fpBobFilter = 0.5f;       // 0..1: smooths the head-bone bob of walk / run / combat animations (position only)
+    int fpZoomNotches = 8;          // mouse-wheel notches sent to zoom fully in (the game's zoom levels)
+    int fpZoomOutNotches = 3;       // notches back out when first person is switched off
+    bool fpSuspendCutscenes = true; // scripted / cutscene cameras keep the game's camera (first person waits)
+
+    // ---- CDVR 1.1: stereo reconstruction (VRMode = Recon): one view drawn, both eyes rebuilt from its depth
+    float reconParallax = 1.0f;     // x the real eye distance
+    float reconNearLimit = 0.35f;   // m: closer than this, depth grows more slowly (narrower gaps); 0 = off
+    int reconGapReach = 96;         // pixels (at 1920 wide) a gap looks sideways for the background behind it
+    float reconEyeCover = 0.5f;     // 1.3.2: share of each eye's outer strip the drawn view covers (GOTGVR recon_eye_cover; 0 fastest, 1 = wide view)
+    float reconDetail = 0.5f;       // 1.3.2: blend band detail kept (0..1)
+    float reconBlend = 2.0f;        // 1.3.2: blend band strength b (0..3; GOTGVR default 2): R = 6 max(1,b), s = min(0.3 b, 0.9)
+    int reconEdgeGuard = 1;         // texels the fill keeps away from the background's edge (anti-aliased edge pixels carry the object)
+    int reconDebug = 0;             // 1 = tint the rebuilt areas (orange stretched, red nothing found)
+
+    // ---- CDVR 1.1: performance
+    int fpsLimit = 0;               // frames per second cap at the game's Present (0 = off: the headset paces)
+
+    // ---- CDVR 1.1: panel / screenshots / hotkeys
+    float menuOpacity = 0.85f;      // panel background opacity
+    int screenshotView = 0;         // 0 = left eye as the headset shows it, 1 = both eyes side by side
+    std::vector<std::pair<std::string, std::string>> hotkeys;  // hotkey_<name> = <key> | <pad> (as written in the config)
 
     // Game patches (replace the equivalent (another mod) options)
     bool uncapCutsceneFps = true;

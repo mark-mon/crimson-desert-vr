@@ -16,6 +16,10 @@ void OnGameCamera(float yawDeg, float pitchDeg, float fovYDeg);
 // camera = game camera * D * head. Identity when head aim has never turned the camera.
 void RenderOffset(float D[3][3]);
 bool Active();
+void RenderOffsetQuat(float q[4]);   // D as a quaternion (camera node, HeadInCamera)
+bool RenderOffsetIdentity();
+bool Steering();
+bool NodeReference(float gy, float gp, float* ry, float* rp);  // camera node: reference yaw / pitch for this camera                     // CDVR 1.1: first-person / combat head steering is turning the game camera now
 // The HUD is aim-locked (centred on the view axis, HudAimDistance): crosshair seen / Q-LT aiming / always (trigger 3)
 bool HudAimLock();
 const char* Status();

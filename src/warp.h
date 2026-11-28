@@ -19,6 +19,19 @@ void Hold(int eye);
 // other eye's own camera of this tick. Returns the rebuilt image (PIXEL_SHADER_RESOURCE, RGBA16F) or nullptr.
 ID3D12Resource* Rebuild(int source, ID3D12Resource* srcColor, ID3D12Resource* histColor, bool haveHist, DXGI_FORMAT colorFmt,
                         const float eyeOffset[3], bool useRealDest);
+// ---- CDVR 1.1: stereo reconstruction (VRMode Recon)
+// One centre view per tick (captured as eye 0 at the upscaler); at its present both eyes are rebuilt from its picture
+// and depth. tan: left (negative), right, up, down (negative); rot: rows of the eye -> centre view rotation; off: the
+// eye's position in the centre view's axes, game units.
+struct ReconEye { float tan[4]; float rot[3][3]; float off[3]; };
+struct ReconParams { float nearLimit = 0; int reach = 96; float soft = 2; float detail = 0.5f; int guard = 1; int debug = 0; float coverTan[4] = {0, 0, 0, 0}; };
+// Returns false (out untouched) when there is no fresh capture of the centre view (no DLSS / FSR, menus).
+// out[e]: RGBA16F images (PIXEL_SHADER_RESOURCE) of outW x outH.
+bool ReconBuild(ID3D12Resource* srcColor, DXGI_FORMAT colorFmt, unsigned outW, unsigned outH, const ReconEye eyes[2],
+                const ReconParams& p, ID3D12Resource* out[2]);
+bool ReconSourceTangents(float tan[4]);   // the centre view's own frustum (from its camera constants)
+const char* ReconStatus();
+
 void SetBackSign(int s);  // dev
 void SetMotion(bool on);  // dev
 void RequestDump(int eye);

@@ -34,7 +34,8 @@ DWORD WINAPI Thread(LPVOID) {
     uintptr_t fn = 0;
     for (int attempt = 0; attempt < 60 && !fn; ++attempt) {
         Sleep(attempt ? 1000 : 4000);
-        auto hits = camhook::FindPattern(kFn);
+        auto hits = camhook::FindPatternAny({kFn, "48 89 5C 24 10 44 88 4C 24 20 48 89 4C 24 08 55 56 57 41 56 41 57 48 83 EC ?? 49 8B E8 "
+                                                       "48 8B 42 ?? 48 8B 08 80 3D ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 83 79 ?? 00 0F 84"}, "letterbox pass");
         if (hits.size() == 1) fn = hits[0];
         else if (hits.size() > 1) { LOG("Letterbox: %zu matches for the letterbox pass - cinematic bars stay", hits.size()); return 0; }
     }

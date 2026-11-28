@@ -24,6 +24,7 @@
 #include "log.h"
 #include "vr_shared.h"
 #include "camhook.h"
+#include "compat.h"
 #include "qpcprobe.h"
 #include <cstring>
 #include <vector>
@@ -32,8 +33,11 @@
 
 namespace stereo_render {
 namespace {
+// CDVR 1.1 (version-agnostic): the frame timer's field offsets, read from the matched code itself
+// (mov rdx,[rcx+T]; mov eax,[rdx+D]; mov [rdx+P],eax) - build 26776744: T 0x68, D 0x6C, P 0x68, last QPC = P - 8
+size_t g_offTimer = 0x68, g_offLast = 0x60;
 
-std::atomic<int> g_mode{0};               // 0 off, 2 native (synchronized), 4 alternate eye
+std::atomic<int> g_mode{0};               // 0 off, 2 native (synchronized), 4 alternate eye, 5 reconstruction (one centre view)
 std::atomic<int> g_eye{0};                // eye of the main-view camera update now being rendered
 std::atomic<uint64_t> g_presents{0};      // Present calls (game)
 std::atomic<uint64_t> g_lastMainPresent{0};  // present count at the last main-view update (+1, 0 = never)
@@ -106,7 +110,7 @@ void __fastcall Hk_FrameTime(void* game) {
             g_heldDtPending = false;
             void* tm = nullptr; SIZE_T g2 = 0;
             float f[3] = {};  // +0x6C dt, +0x70 / +0x74 raw dt
-            if (ReadProcessMemory(GetCurrentProcess(), (uint8_t*)game + 0x68, &tm, 8, &g2) && tm &&
+            if (ReadProcessMemory(GetCurrentProcess(), (uint8_t*)game + g_offTimer, &tm, 8, &g2) && tm &&
                 ReadProcessMemory(GetCurrentProcess(), (uint8_t*)tm + 0x6C, f, 12, &g2)) {
                 const double real = prevLeft > 0 ? (double)(now - prevLeft) / (double)qpcprobe::Freq() : 0.0;
                 // only when the left dt is clearly short of the real time since the previous left frame
@@ -127,9 +131,9 @@ void __fastcall Hk_FrameTime(void* game) {
         {
             static long s_n = 0;
             void* tm = nullptr; SIZE_T g2 = 0;
-            if ((s_n++ % 4000) == 10 && ReadProcessMemory(GetCurrentProcess(), (uint8_t*)game + 0x68, &tm, 8, &g2) && tm) {
+            if ((s_n++ % 4000) == 10 && ReadProcessMemory(GetCurrentProcess(), (uint8_t*)game + g_offTimer, &tm, 8, &g2) && tm) {
                 float f[4] = {};
-                ReadProcessMemory(GetCurrentProcess(), (uint8_t*)tm + 0x68, f, 16, &g2);
+                ReadProcessMemory(GetCurrentProcess(), (uint8_t*)tm + g_offLast + 8, f, 16, &g2);
                 LOG("STEREO: left frame timer: prev dt %.5f dt %.5f raw %.5f %.5f", f[0], f[1], f[2], f[3]);
             }
         }
@@ -140,19 +144,19 @@ void __fastcall Hk_FrameTime(void* game) {
     long long last = 0;
     SIZE_T got = 0;
     void* timer = nullptr;
-    if (ReadProcessMemory(GetCurrentProcess(), (uint8_t*)game + 0x68, &timer, 8, &got) && timer &&
-        ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + 0x60, &last, 8, &got) && last > 0) {
+    if (ReadProcessMemory(GetCurrentProcess(), (uint8_t*)game + g_offTimer, &timer, 8, &got) && timer &&
+        ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + g_offLast, &last, 8, &got) && last > 0) {
         // test 093: the QPC override alone did NOT hold the clock (held frames had dt 0.005-0.012 s: the game time,
         // cloth, wind and animation advanced between the eyes). The timer's fields are now restored directly:
         // last counter as before, dt / raw dt 0, previous dt unchanged -> the next left frame gets the full elapsed time.
         uint8_t saved[0x18] = {};  // +0x60 last QPC (8), +0x68 prev dt, +0x6C dt, +0x70 / +0x74 raw dt
-        const bool haveSaved = ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + 0x60, saved, sizeof(saved), &got) != 0;
+        const bool haveSaved = ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + g_offLast, saved, sizeof(saved), &got) != 0;
         qpcprobe::BeginOverride(last);
         o_FrameTime(game);
         qpcprobe::EndOverride();
         if (haveSaved && vr::g_config.holdTimerFields) {
             SIZE_T g3 = 0;  // the time the game measured for this frame: carried over to the next left frame
-            if (ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + 0x6C, g_heldDt, 12, &g3)) g_heldDtPending = true;
+            if (ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + g_offLast + 0x0C, g_heldDt, 12, &g3)) g_heldDtPending = true;
             uint8_t fix[0x18];
             memcpy(fix, saved, sizeof(fix));
             // dt, raw dt x2 = HeldFrameDt (prev dt +0x08 and last +0x00 as before the call). User Nov 23: with dt 0
@@ -163,13 +167,13 @@ void __fastcall Hk_FrameTime(void* game) {
             memcpy(fix + 0x10, &hd, 4);
             memcpy(fix + 0x14, &hd, 4);
             SIZE_T put = 0;
-            WriteProcessMemory(GetCurrentProcess(), (uint8_t*)timer + 0x60, fix, sizeof(fix), &put);
+            WriteProcessMemory(GetCurrentProcess(), (uint8_t*)timer + g_offLast, fix, sizeof(fix), &put);
         }
         {   // CDVR diag: what the timer holds on a held frame (dt fields +0x68..+0x74)
             static long s_n = 0;
             if ((s_n++ % 4000) == 10) {
                 float f[4] = {};
-                ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + 0x68, f, 16, &got);
+                ReadProcessMemory(GetCurrentProcess(), (uint8_t*)timer + g_offLast + 8, f, 16, &got);
                 LOG("STEREO: held frame timer: prev dt %.5f dt %.5f raw %.5f %.5f", f[0], f[1], f[2], f[3]);
             }
         }
@@ -185,10 +189,23 @@ void __fastcall Hk_FrameTime(void* game) {
 
 bool InstallFrameTime(bool logMiss) {
     // mov rdi,rcx; mov rdx,[rcx+68h]; mov eax,[rdx+6Ch]; mov [rdx+68h],eax; cmp byte [rip+x],0; je +17h  (function = match - 0x43)
-    auto hits = camhook::FindPattern("48 8B F9 48 8B 51 68 8B 42 6C 89 42 68 80 3D ?? ?? ?? ?? 00 74 17");
+    auto hits = camhook::FindPatternAny({"48 8B F9 48 8B 51 68 8B 42 6C 89 42 68 80 3D ?? ?? ?? ?? 00 74 17",
+                                         "48 8B F9 48 8B 51 ?? 8B 42 ?? 89 42 ?? 80 3D ?? ?? ?? ?? 00 74 ??"}, "frame timer (stereo clock)");
     if (hits.size() != 1) {
         if (logMiss) LOG("STEREO: frame timer NOT FOUND (%zu matches) - no synchronized stereo", hits.size());
         return false;
+    }
+    {
+        uint8_t m[13] = {};
+        SIZE_T g0 = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (void*)hits[0], m, sizeof(m), &g0) && m[12] >= 8 && m[9] == m[12] + 4) {
+            g_offTimer = m[6];
+            g_offLast = (size_t)m[12] - 8;
+            if (g_offTimer != 0x68 || g_offLast != 0x60) LOG("STEREO: frame timer layout changed (timer at +0x%zX, fields at +0x%zX) - using the new offsets", g_offTimer, g_offLast);
+        } else {
+            compat::LayoutProblem("frame timer (stereo clock)");
+            return false;
+        }
     }
     uintptr_t start = camhook::FuncStart(hits[0]);
     if (!start) start = hits[0] - 0x43;   // build 26776744 layout
@@ -254,7 +271,7 @@ bool InstallSceneFrame(bool logMiss) {
     // body bytes after the prologue (vmovaps xmm9,xmm3 / xmm10,xmm2 / xmm6,xmm1; mov rsi,rcx; ...); function = match - 0x40
     const char* kBody = "C5 78 28 CB C5 78 28 D2 C5 F8 28 F1 48 8B F1 45 33 F6 48 8B 49 60 48 8B 89 ?? ?? ?? ?? E8";
     const uint8_t kHead[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18};
-    auto hits = camhook::FindPattern(kBody);
+    auto hits = camhook::FindPatternAny({kBody, "C5 78 28 CB C5 78 28 D2 C5 F8 28 F1 48 8B F1 45 33 F6 48 8B 49 ?? 48 8B 89 ?? ?? ?? ?? E8"}, "scene frame");
     if (hits.size() != 1) {
         if (logMiss) LOG("STEREO: scene frame function NOT FOUND (%zu matches)", hits.size());
         return false;
@@ -323,7 +340,7 @@ DWORD WINAPI ControlThread(LPVOID) {
         char buf[16] = {};
         if (FILE* f = _wfopen(trigger.c_str(), L"r")) { fgets(buf, sizeof(buf), f); fclose(f); }
         DeleteFileW(trigger.c_str());
-        const int m = buf[0] >= '0' && buf[0] <= '3' ? buf[0] - '0' : 1;
+        const int m = buf[0] >= '0' && buf[0] <= '4' ? buf[0] - '0' : 1;
         vr::g_config.vrMode = m;
         SetStereoMode(m);
         LOG("STEREO: dev trigger: VRMode %d", m);
@@ -332,19 +349,22 @@ DWORD WINAPI ControlThread(LPVOID) {
 
 }  // namespace
 
-int CurrentPass() { return g_active.load(std::memory_order_relaxed) ? g_eye.load(std::memory_order_relaxed) : 0; }
+int CurrentPass() { return NativeActive() ? g_eye.load(std::memory_order_relaxed) : 0; }
 long HeldFrames() { return g_held.load(); }
 int ViewCount() { return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 2 ? 2 : 1; }
-int FrameEye() { return g_active.load(std::memory_order_relaxed) ? g_eye.load(std::memory_order_relaxed) : -1; }
+int FrameEye() { return NativeActive() ? g_eye.load(std::memory_order_relaxed) : -1; }
 int PassIndex() { return 0; }
 int SyncPass() {
     return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 2 ? g_syncPass.load(std::memory_order_relaxed) : -1;
 }
-bool NativeActive() { return g_active.load(std::memory_order_relaxed); }
+bool NativeActive() { const int m = g_mode.load(std::memory_order_relaxed); return g_active.load(std::memory_order_relaxed) && (m == 2 || m == 4); }
+bool ReconActive() { return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 5; }
 bool WarpActive() { return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 4; }  // AltEye: every present is its own frame
 void SetStereoMode(int vrMode) {
-    g_mode = vrMode == 2 ? 2 : vrMode == 3 ? 4 : 0;
-    LOG("STEREO: VRMode %d -> %s", vrMode, g_mode == 2 ? "synchronized native stereo (clock held for the right eye)" : g_mode ? "alternate eye per frame" : "stereo off");
+    g_mode = vrMode == 2 ? 2 : vrMode == 3 ? 4 : vrMode == 4 ? 5 : 0;
+    const int m = g_mode.load();
+    LOG("STEREO: VRMode %d -> %s", vrMode, m == 2 ? "synchronized native stereo (clock held for the right eye)" : m == 4 ? "alternate eye per frame" :
+        m == 5 ? "stereo reconstruction (one centre view, both eyes rebuilt from depth)" : "stereo off");
 }
 void SetNativeMode(bool on) { SetStereoMode(on ? 2 : 0); }
 
@@ -361,6 +381,7 @@ int NextEye() {
         g_runStart = GetTickCount64();
     }
     if (!g_active.load(std::memory_order_relaxed)) return -1;
+    if (g_mode.load(std::memory_order_relaxed) == 5) return -1;  // reconstruction: one centre (mono) view per tick
     if (g_mode.load(std::memory_order_relaxed) == 2) return g_syncPass.load(std::memory_order_relaxed);
     const int e = g_eye.load(std::memory_order_relaxed) ^ 1;
     g_eye = e;
@@ -393,7 +414,7 @@ unsigned long GameThreadId() { return g_gameThread.load(std::memory_order_relaxe
 PassTotals TakePassTotals() { return PassTotals{}; }
 
 void Install() {
-    if ((vr::g_config.vrMode == 2 || vr::g_config.vrMode == 3) && vr::g_config.vrOutput) {
+    if ((vr::g_config.vrMode == 2 || vr::g_config.vrMode == 3 || vr::g_config.vrMode == 4) && vr::g_config.vrOutput) {
         SetStereoMode(vr::g_config.vrMode);
     }
     HANDLE t = CreateThread(nullptr, 0, ControlThread, nullptr, 0, nullptr);

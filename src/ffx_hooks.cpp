@@ -236,10 +236,13 @@ uint32_t Hk_Dispatch(Ctx* ctx, const Header* desc) {
     eye_history::Suspend noHistory;  // copies inside the upscale (ours and FSR's own) are not the game's history copies
     ID3D12Resource* rebuilt = nullptr;
     if (desc && desc->type == kDispatchUpscale) desc = RebuildDesc(desc, &rebuilt);
-    if (desc && desc->type == kDispatchUpscale && warp::Wanted() && stereo_render::FrameEye() >= 0) {  // frame warp
+    if (desc && desc->type == kDispatchUpscale && warp::Wanted() && (stereo_render::FrameEye() >= 0 || stereo_render::ReconActive())) {  // frame warp / reconstruction
         stereo_edge::Inputs in;
         ID3D12GraphicsCommandList* cl = nullptr;
-        if (DescInputs(desc, &in, &cl)) warp::OnUpscalerInputs(cl, in, in.eye);  // the rebuilt vectors when there are any
+        if (DescInputs(desc, &in, &cl)) {
+            if (stereo_render::ReconActive()) in.eye = 0;  // CDVR 1.1: the centre view's depth
+            warp::OnUpscalerInputs(cl, in, in.eye);  // the rebuilt vectors when there are any
+        }
     }
     if (desc && desc->type == kDispatchUpscale && !rebuilt) desc = EdgeDesc(desc);
     if (!desc || desc->type != kDispatchUpscale || !Enabled() || !stereo_render::NativeActive())

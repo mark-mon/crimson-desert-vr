@@ -677,7 +677,8 @@ void __fastcall Hk_UiWidget(void* a, void* b, void* c, void* d, uint64_t e, uint
 
 void InstallUiHook() {
     {
-        auto w = camhook::FindPattern("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 50 48 8B 41 18 4D 8B D8 4C 8B C1 BD 01 00 00 00 49 8B F9 48 8B F2 0F B6 58 10");
+        auto w = camhook::FindPatternAny({"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 50 48 8B 41 18 4D 8B D8 4C 8B C1 BD 01 00 00 00 49 8B F9 48 8B F2 0F B6 58 10",
+                                           "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC ?? 48 8B 41 ?? 4D 8B D8 4C 8B C1 BD 01 00 00 00 49 8B F9 48 8B F2 0F B6 58 ??"}, "UI widget render (crosshair)");
         if (w.size() == 1) {
             MH_STATUS a = MH_CreateHook((void*)w[0], (void*)&Hk_UiWidget, (void**)&o_UiWidget);
             MH_STATUS b = a == MH_OK ? MH_EnableHook((void*)w[0]) : a;
@@ -686,7 +687,8 @@ void InstallUiHook() {
             LOG("UI probe: UI widget render not found (%zu)", w.size());
         }
     }
-    auto h = camhook::FindPattern("45 3B C1 0F 84 ?? ?? ?? ?? 48 89 5C 24 10 44 89 44 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 80 00 00 00");
+    auto h = camhook::FindPatternAny({"45 3B C1 0F 84 ?? ?? ?? ?? 48 89 5C 24 10 44 89 44 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 80 00 00 00",
+                                       "45 3B C1 0F 84 ?? ?? ?? ?? 48 89 5C 24 10 44 89 44 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ?? ?? 00 00"}, "UI instance render (HUD layer)");
     if (h.size() != 1) { LOG("UI probe: renderInstances not found (%zu)", h.size()); return; }
     MH_STATUS a = MH_CreateHook((void*)h[0], (void*)&Hk_UiRender, (void**)&o_UiRender);
     MH_STATUS b = a == MH_OK ? MH_EnableHook((void*)h[0]) : a;

@@ -121,9 +121,11 @@ bool Active() {
 extern "C" void CamCbFinalise(uint8_t* cb, uint8_t* view) {
     if (!cb || !view || view != camera_hook::MainView()) return;
     ++g_calls;
-    if (!stereo_render::NativeActive()) return;
+    // CDVR 1.1: stereo reconstruction draws one centre view per tick; it is kept as "eye 0" (the rebuild's source camera)
+    const bool recon = stereo_render::ReconActive();
+    if (!stereo_render::NativeActive() && !recon) return;
     float lat = 0;
-    const int eye = EyeOf(cb, &lat);
+    const int eye = recon ? 0 : EyeOf(cb, &lat);
     if (eye < 0) return;  // not a stereo eye camera (other views, mono)
     g_lat[eye] = lat;
     if (!memcmp(cb, cb + kParam, kParam)) return;  // the view runs without history (previous == current)
