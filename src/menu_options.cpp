@@ -31,6 +31,52 @@
 // Graphics, Screen, Advanced, Effects, Hotkeys), each tab in sections. Changes apply live where the mod can; the config
 // file is written when the panel closes.
 namespace menu_options {
+
+namespace {
+// Panel dump (Advanced page): a text file with every option, then vrkit walks the pages and xr_screen saves the images.
+void DumpPanel() {
+    if (vrkit::menu::core::DumpActive()) return;
+    const std::wstring dir = shot::NewFolder(L"panel_dump");
+    auto& opts = vrkit::Options::Get();
+    std::string out;
+    char line[256];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    snprintf(line, sizeof line, "# CDVR %s panel settings (%04u-%02u-%02u %02u:%02u)\n\n", CDVR_VERSION, t.wYear, t.wMonth, t.wDay,
+             t.wHour, t.wMinute);
+    out += line;
+    out += "Value = as shown in the panel; [Key = value] = the line in cdvr_config.txt (no key: an action, not saved).\n";
+    int pageNo = 0;
+    for (const std::string& pg : opts.Pages()) {
+        snprintf(line, sizeof line, "\n## %02d %s\n", ++pageNo, pg.c_str());
+        out += line;
+        std::string group = "\x01";
+        for (const vrkit::Option& op : opts.All()) {
+            if (op.page != pg || (op.visible && !op.visible())) continue;   // as the panel shows it now
+            if (op.group != group) {
+                group = op.group;
+                if (!group.empty()) out += "\n### " + group + "\n";
+            }
+            out += "\n- " + op.label;
+            if (op.type != vrkit::OptType::Action) out += ": " + opts.DisplayText(op);
+            if (!op.key.empty()) {
+                out += "  [" + op.key + " = " + opts.ValueText(op) + "]";
+                if (!op.defaultText.empty() && op.defaultText != opts.ValueText(op)) out += "  (default " + op.defaultText + ")";
+            }
+            if (op.needsRestart) out += "  (restart)";
+            out += "\n";
+            if (!op.help.empty()) out += "  " + op.help + "\n";
+        }
+    }
+    const std::wstring path = dir + L"\\settings.md";
+    if (FILE* f = _wfopen(path.c_str(), L"wb")) {
+        fwrite(out.data(), 1, out.size(), f);
+        fclose(f);
+    }
+    LOG("Panel dump: %zu options written to %ls; page images follow", opts.All().size(), path.c_str());
+    vrkit::menu::core::StartDump();
+}
+}  // namespace
 namespace {
 
 vrkit::menu::Placement g_place;  // where the menu panel appears (World / Head anchor)
@@ -385,6 +431,10 @@ void Register() {
                              "fallback signatures and data-layout checks for game updates; a hook that is not found switches only its "
                              "own feature off."), "Diagnostics");
         }
+        grp(o.AddAction("Advanced", "Dump all panel pages (images + settings)", [] { DumpPanel(); },
+                        "Saves a PNG of every page of this panel (long pages in several parts) and a text file with every "
+                        "setting, its config key, current value, default and help text, in <game>\\CDVR\\panel_dump_<date>. "
+                        "Takes a few seconds; the panel walks through the pages by itself."), "Diagnostics");
         grp(o.AddAction("Advanced", "Debug: capture 4 frames (in 5 s)", [] { xr::RequestShotBurst(5000); },
                         "Saves the next 4 frames sent to the headset as xrshot_N.bmp in the game folder, 5 seconds after you press "
                         "it: close the panel and hold still. For bug reports."), "Diagnostics");
@@ -471,6 +521,12 @@ void PerFrame() {
     fp::Frame();
     static ULONGLONG s_next = 0;
     if (GetTickCount64() > s_next) { s_next = GetTickCount64() + 15000; rawinput::Report(); }
+    static ULONGLONG s_trig = 0;   // dev: cdvr_paneldump.trigger in the game folder = the panel dump (Advanced page)
+    if (GetTickCount64() > s_trig) {
+        s_trig = GetTickCount64() + 1000;
+        const std::wstring tp = vr::g_gameDir + L"\\cdvr_paneldump.trigger";
+        if (GetFileAttributesW(tp.c_str()) != INVALID_FILE_ATTRIBUTES) { DeleteFileW(tp.c_str()); DumpPanel(); }
+    }
 }
 
 const vrkit::menu::Placement& Placement() { return g_place; }

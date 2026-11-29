@@ -43,6 +43,7 @@
 #include "vrkit_menu_d3d12.h"
 #include "vrkit_menu_placement.h"
 #include "shot.h"
+#include "vrkit_menu_core.h"
 #include "depthgrab.h"
 
 namespace xr {
@@ -1164,6 +1165,8 @@ bool EnsureMenuSwapchain() {
 }
 
 // Once per OpenXR frame, before xrEndFrame. Returns the menu layer while the menu is open, else nullptr.
+void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET,
+                 const std::wstring& path = std::wstring());
 const XrCompositionLayerBaseHeader* MenuFrame() {
     ULONGLONG now = GetTickCount64();
     ++g_xrFramesThisSecond;
@@ -1204,6 +1207,10 @@ const XrCompositionLayerBaseHeader* MenuFrame() {
         g_queue->Signal(g_menuFence, ++g_menuFenceValue);
         g_menuAllocFence[f] = g_menuFenceValue;
         if (g_menuShot) SaveXrImage(img);
+        std::string dumpName;   // panel dump (Advanced page): this frame's panel image as a PNG
+        if (vrkit::menu::core::DumpShot(&dumpName))
+            SavePngShot(vrkit::menu12::Texture(), 1, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        shot::DumpDir() + L"\\" + std::wstring(dumpName.begin(), dumpName.end()) + L".png");
     }
     g_menuShot = false;
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1800,7 +1807,7 @@ void SaveXrImage(ID3D12Resource* img, UINT slice, D3D12_RESOURCE_STATES state, c
 
 // CDVR 1.1 screenshot (Delete / panel): the eye image(s) of this frame at full resolution -> PNG on a worker thread.
 // views: 1 = slice 0 (left eye), 2 = slices 0 and 1 side by side (both eyes; mono / flat images have one slice).
-void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET) {
+void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state, const std::wstring& path) {
     D3D12_RESOURCE_DESC d = img->GetDesc();
     if (views > (int)d.DepthOrArraySize) views = (int)d.DepthOrArraySize;
     if (views < 1) views = 1;
@@ -1834,8 +1841,9 @@ void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state = D
     }
     g_alloc[f]->Reset();
     g_list->Reset(g_alloc[f], nullptr);
+    const bool needBarrier = state != D3D12_RESOURCE_STATE_COPY_SOURCE;   // the panel texture already is
     auto b0 = Transition(img, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    g_list->ResourceBarrier(1, &b0);
+    if (needBarrier) g_list->ResourceBarrier(1, &b0);
     for (int v = 0; v < views; ++v) {
         D3D12_TEXTURE_COPY_LOCATION dst{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
         dst.PlacedFootprint = fp[v];
@@ -1844,7 +1852,7 @@ void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state = D
         g_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
     auto b1 = Transition(img, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
-    g_list->ResourceBarrier(1, &b1);
+    if (needBarrier) g_list->ResourceBarrier(1, &b1);
     g_list->Close();
     ID3D12CommandList* lists[] = {g_list};
     g_queue->ExecuteCommandLists(1, lists);
@@ -1856,7 +1864,7 @@ void SavePngShot(ID3D12Resource* img, int views, D3D12_RESOURCE_STATES state = D
     D3D12_RANGE r{0, (SIZE_T)bd.Width};
     if (SUCCEEDED(rb->Map(0, &r, reinterpret_cast<void**>(&data)))) {
         const uint8_t* rows[2] = {data + fp[0].Offset, data + fp[1].Offset};
-        shot::SaveAsync(shot::NextPath(), rows, fp[0].Footprint.RowPitch, (unsigned)d.Width, d.Height, (int)d.Format, views);
+        shot::SaveAsync(path.empty() ? shot::NextPath() : path, rows, fp[0].Footprint.RowPitch, (unsigned)d.Width, d.Height, (int)d.Format, views);
         rb->Unmap(0, nullptr);
     }
     rb->Release();

@@ -89,6 +89,20 @@ std::wstring NextPath() {
     return sdir + name;
 }
 
+std::wstring g_dumpDir;
+std::wstring NewFolder(const wchar_t* prefix) {
+    const std::wstring dir = vr::g_gameDir + L"\\CDVR";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t name[128];
+    swprintf(name, 128, L"\\%ls_%04u-%02u-%02u_%02u-%02u-%02u", prefix, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    g_dumpDir = dir + name;
+    CreateDirectoryW(g_dumpDir.c_str(), nullptr);
+    return g_dumpDir;
+}
+std::wstring DumpDir() { return g_dumpDir; }
+
 bool SaveAsync(const std::wstring& path, const uint8_t* const* rows, unsigned rowPitch, unsigned w, unsigned h, int format, int nImages) {
     if (!w || !h || nImages < 1) return false;
     Job* j = new Job{path, {}, w * (unsigned)nImages, h};

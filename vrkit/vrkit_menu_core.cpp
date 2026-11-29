@@ -40,6 +40,10 @@ float g_openAnim = 0.f;      // 0 -> 1 when the panel opens (fade / slide in)
 // mouse hit areas, collected while drawing (used on the next frame's input)
 struct Hit { float x0, y0, x1, y1; int kind; int idx; float v0, v1; };   // kind: 0 tab, 1 row, 2 value bar, 3 close, 4 hotkey X (unbind), 5 button (v0 = which)
 std::vector<Hit> g_hits;
+// panel dump (StartDump): page, shot within the page (scroll step), time the shot was set up, frame ready to capture
+struct Dump { bool active = false, ready = false, lastOfPage = false; int page = 0, shot = 0; double t0 = 0;
+              int savedPage = 0, savedSel = 0; bool savedOpen = false; } g_dump;
+double NowS() { LARGE_INTEGER c, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart / (double)f.QuadPart; }
 
 void StartCapture(int optIndex) { g_capOpt = optIndex; input::CaptureBegin(); }
 
@@ -180,6 +184,8 @@ bool UpdateInput() {
     static int rehook = 0;
     if ((++rehook % 300) == 1) input::InstallHooks();   // the game may load XInput late
     uint32_t b = input::Poll();
+    (void)b;
+    if (g_dump.active) return true;   // panel dump: the walk owns the page and selection
     if (g_open && g_capOpt >= 0) {   // capturing a hotkey: every key / button goes to the binding, not to the menu
         auto& all = Options::Get().All();
         if (g_capOpt >= (int)all.size() || all[g_capOpt].type != OptType::Hotkey) { g_capOpt = -1; }
@@ -559,6 +565,15 @@ void BuildFrame() {
         rowY[r] = total; total += rowH;
     }
     const float listH = listBottom - listTop;
+    if (g_dump.active) {   // panel dump: shot k shows the list from k * (a screen less two rows) down
+        const float target = g_dump.shot * (std::max)(rowH, listH - rowH * 2.f);
+        int sel = 0;
+        if (g_dump.shot > 0)
+            for (sel = 0; sel + 1 < (int)items.size() && rowY[sel] + rowH * 0.5f - listH * 0.5f < target; ++sel) {}
+        g_sel = sel;
+        g_dump.lastOfPage = total <= listH || target >= total - listH - 0.5f || sel + 1 >= (int)items.size();
+        if (NowS() - g_dump.t0 >= 0.6) g_dump.ready = true;   // tab underline / selection bar have settled
+    }
     float scroll = 0.f;
     if (total > listH && g_sel >= 0 && g_sel < (int)items.size()) {
         scroll = rowY[g_sel] + rowH * 0.5f - listH * 0.5f;
@@ -824,6 +839,36 @@ void BuildFrame() {
 }
 
 bool IsOpen() { return g_open; }
+void StartDump() {
+    if (g_dump.active || Options::Get().Pages().empty()) return;
+    g_dump = Dump{};
+    g_dump.savedPage = g_page; g_dump.savedSel = g_sel; g_dump.savedOpen = g_open;
+    g_capOpt = -1;
+    if (!g_open) OpenNow();
+    g_openAnim = 1.f;
+    g_dump.active = true; g_page = 0; g_sel = 0; g_dump.t0 = NowS();
+    Log("vrkit: panel dump started (%zu pages)", Options::Get().Pages().size());
+}
+bool DumpActive() { return g_dump.active; }
+bool DumpShot(std::string* name) {
+    if (!g_dump.active || !g_dump.ready) return false;
+    auto pages = Options::Get().Pages();
+    std::string pg = g_dump.page < (int)pages.size() ? pages[g_dump.page] : "page";
+    for (auto& ch : pg) if (!isalnum((unsigned char)ch)) ch = '_';
+    char buf[160];
+    snprintf(buf, sizeof buf, "%02d_%s_%d", g_dump.page + 1, pg.c_str(), g_dump.shot + 1);
+    if (name) *name = buf;
+    g_dump.ready = false; g_dump.t0 = NowS();
+    if (g_dump.lastOfPage) { ++g_dump.page; g_dump.shot = 0; } else ++g_dump.shot;
+    g_page = (std::min)(g_dump.page, (int)pages.size() - 1); g_sel = 0;
+    if (g_dump.page >= (int)pages.size()) {   // done: back to where the user was
+        g_dump.active = false;
+        g_page = g_dump.savedPage; g_sel = g_dump.savedSel;
+        if (!g_dump.savedOpen) Close();
+        Log("vrkit: panel dump finished");
+    }
+    return true;
+}
 void SetOpen(bool open) { if (open == g_open) return; if (open) OpenNow(); else Close(); }
 bool IsCapturing() { return g_open && g_capOpt >= 0; }
 void SetBackgroundAlpha(float a) { g_s.backgroundAlpha = a < 0.3f ? 0.3f : a > 1.f ? 1.f : a; }

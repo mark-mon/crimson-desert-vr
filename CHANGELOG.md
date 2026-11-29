@@ -14,6 +14,9 @@
   repeated an eye), that eye's image was shown to both eyes for one frame: a flash with no depth. The missing eye
   now shows its own last image instead (the headset turns it to the current head pose). The log line "Native
   stereo" counts these ("its last image shown N").
+- **Panel dump** (Advanced page, "Dump all panel pages"): saves a PNG of every panel page (long pages in several
+  parts) and `settings.md` with every setting shown, its config key, value, default and help text, in
+  `<game>\\CDVR\\panel_dump_<date>`. For documentation and bug reports.
 - `RecenterKey` from older config files works again (as the recenter hotkey); the old default F8 is ignored because
   F8 now cycles the VR mode. Recenter is set on the Hotkeys tab (F9 by default).
 

@@ -32,6 +32,12 @@ bool IsOpen();
 bool IsCapturing();   // a hotkey row is waiting for a key / button (the host keeps its hotkeys quiet)
 void SetOpen(bool open);
 void SetBackgroundAlpha(float a);   // panel opacity, live
+// Panel dump (docs): opens the panel and walks every page, scrolled through to its end; the host captures the menu
+// texture of each frame for which DumpShot() returns true (name = suggested file name without extension). Input is
+// ignored while it runs; the page, selection and open state are restored at the end.
+void StartDump();
+bool DumpActive();
+bool DumpShot(std::string* name);
 } // namespace core
 
 } } // namespace vrkit::menu
