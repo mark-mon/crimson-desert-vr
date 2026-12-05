@@ -11,6 +11,10 @@ std::vector<uintptr_t> FindPattern(const char* pattern);
 std::vector<uintptr_t> FindPatternAny(std::initializer_list<const char*> patterns, const char* what);
 // CDVR 1.1: the drawn view of the main camera (reconstruction source): tangents left right up down, near plane
 bool MainViewCamera(float tan[4], float* nearZ);
+// CDVR 1.4 (Fast Stereo Reconstruction): the camera each eye was last drawn with, as the mod set it (world axes from the
+// view matrix the game uses; the camera looks down -back). tan: left (negative), right, up, down (negative).
+struct EyeCamera { float right[3], up[3], back[3], pos[3], tan[4], nearZ; bool valid; unsigned long long serial; };
+bool LastEyeCamera(int eye, EyeCamera* out);
 // head steering (aim.cpp) in HeadInCamera mode: the game's own camera yaw / pitch before the head pose
 bool NodeGameCamera(float* yawDeg, float* pitchDeg);
 uintptr_t FuncStart(uintptr_t addr);  // function containing addr (exception table), 0 if unknown  // exe code, read with ReadProcessMemory

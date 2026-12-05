@@ -6,6 +6,7 @@
 // Found by signature (no fixed offsets): the getter's prologue, else its call site in the per-frame function.
 // Stage 2 test: cdvr_camyaw.trigger (degrees) rotates the returned view matrix by that yaw - does the picture turn?
 #include "camhook.h"
+#include "fast_view.h"
 #include "recon_view.h"
 #include "jitprobe.h"
 #include "compat.h"
@@ -489,7 +490,9 @@ void __fastcall Hk_CamApply(void* ctrl, uint8_t* state, uint8_t a, uint8_t b) {
         }
         if (!ok) return o_CamApply(ctrl, state, a, b);
     }
-    const int pass = stereo_render::SyncPass();
+    // CameraSync belongs to synchronized stereo (the right frame repeats the left frame's moment); Fast Stereo
+    // Reconstruction runs the clock every frame, so the camera moves on every frame
+    const int pass = stereo_render::WarpActive() ? -1 : stereo_render::SyncPass();
     if (pass == 0) {
         memcpy(g_leftCam, state + kCamOff, kCamLen);
         g_leftCamAt = GetTickCount64();
@@ -706,6 +709,9 @@ void InstallCamApply() {
         (unsigned long long)(fn - base), (int)a, (int)b, (int)vr::g_config.headInCamera);
 }
 
+EyeCamera g_eyeCam[2];
+SRWLOCK g_eyeCamLock = SRWLOCK_INIT;
+unsigned long long g_eyeCamSerial = 0;
 void ApplyHead(float* v, float* p, int eye) {
     // HeadInCamera: the camera node already carries this frame's head pose -> only the eye-in-head pose here
     const bool src = g_srcActive.load(std::memory_order_relaxed) && !g_nodeRendered.load(std::memory_order_relaxed);
@@ -784,6 +790,14 @@ void ApplyHead(float* v, float* p, int eye) {
         aU = h.eyeTan[eye][0] * s; aD = h.eyeTan[eye][1] * s; aL = h.eyeTan[eye][2] * s; aR = h.eyeTan[eye][3] * s;
         if (aL + aR < 0.1f || aU + aD < 0.1f) aL = aR = aU = aD = 0;
     }
+    if (eye >= 0 && stereo_render::WarpActive()) {
+        // CDVR 1.4 Fast Stereo Reconstruction (Stereo Recon v2 "drawn view"): every drawn eye covers what BOTH eyes see,
+        // so the eye rebuilt from it has picture out to its own outer edge (else that strip would only ever come from
+        // its own frame of the tick before). Union of the two frusta, width grown 3 % around its centre for parallax.
+        float L = 0, R = 0, U = 0, D = 0;
+        FastUnionTangents(h.eyeTan, &L, &R, &U, &D);
+        aL = L * s; aR = R * s; aU = U * s; aD = D * s;
+    }
     if (!g_noProj.load(std::memory_order_relaxed)) {
         if (aL > 0.f) {
             p[0] = 2.f / (aL + aR);
@@ -807,6 +821,37 @@ void ApplyHead(float* v, float* p, int eye) {
     {  // JitterSync: same jitter for both eyes of a tick, one Halton phase per tick
         float jx = 0, jy = 0;
         if (jittersync::ProjOffset(eye, &jx, &jy)) { p[8] += jx; p[9] += jy; }
+    }
+    if (eye >= 0) {   // CDVR 1.4: the camera this eye is drawn with (frame warp / Fast Stereo Reconstruction)
+        EyeCamera ec{};
+        float ax[3][3];
+        for (int c = 0; c < 3; ++c)
+            for (int j = 0; j < 3; ++j) ax[c][j] = v[j * 4 + c];   // column c of the 3x3 = camera axis c in world
+        for (int j = 0; j < 3; ++j) {
+            ec.right[j] = ax[0][j];
+            ec.up[j] = ax[1][j];
+            ec.back[j] = -ax[2][j];   // the game's camera looks down +column 2 (clip w = view z)
+            ec.pos[j] = -(v[12] * ax[0][j] + v[13] * ax[1][j] + v[14] * ax[2][j]);
+        }
+        if (aL > 0.f) { ec.tan[0] = -aL; ec.tan[1] = aR; ec.tan[2] = aU; ec.tan[3] = -aD; }
+        else { ec.tan[0] = -tanH; ec.tan[1] = tanH; ec.tan[2] = tanV; ec.tan[3] = -tanV; }
+        ec.nearZ = p[14] > 1e-4f && p[14] < 50.f ? p[14] : p[11] > 1e-4f && p[11] < 50.f ? p[11] : 0.f;
+        ec.valid = ec.nearZ > 0.f;
+        AcquireSRWLockExclusive(&g_eyeCamLock);
+        ec.serial = ++g_eyeCamSerial;
+        g_eyeCam[eye] = ec;
+        const EyeCamera other = g_eyeCam[eye ^ 1];
+        ReleaseSRWLockExclusive(&g_eyeCamLock);
+        static ULONGLONG s_log = 0;
+        if (other.valid && GetTickCount64() - s_log > 30000) {
+            s_log = GetTickCount64();
+            float d[3] = {ec.pos[0] - other.pos[0], ec.pos[1] - other.pos[1], ec.pos[2] - other.pos[2]};
+            LOG("camhook: eye %d camera: pos %.2f %.2f %.2f, tan %.3f %.3f %.3f %.3f, near %.3f; eye %d - eye %d along right %.4f up "
+                "%.4f back %.4f",
+                eye, ec.pos[0], ec.pos[1], ec.pos[2], ec.tan[0], ec.tan[1], ec.tan[2], ec.tan[3], ec.nearZ, eye, eye ^ 1,
+                d[0] * ec.right[0] + d[1] * ec.right[1] + d[2] * ec.right[2], d[0] * ec.up[0] + d[1] * ec.up[1] + d[2] * ec.up[2],
+                d[0] * ec.back[0] + d[1] * ec.back[1] + d[2] * ec.back[2]);
+        }
     }
     vrs::UsedSample u;
     u.valid = true;
@@ -1075,6 +1120,13 @@ bool NodeGameCamera(float* yawDeg, float* pitchDeg) {
     *yawDeg = g_ngYaw.load();
     *pitchDeg = g_ngPitch.load();
     return true;
+}
+bool LastEyeCamera(int eye, EyeCamera* out) {
+    if (eye < 0 || eye > 1) return false;
+    AcquireSRWLockShared(&g_eyeCamLock);
+    *out = g_eyeCam[eye];
+    ReleaseSRWLockShared(&g_eyeCamLock);
+    return out->valid;
 }
 bool MainViewCamera(float tan[4], float* nearZ) {
     if (GetTickCount64() - g_mvAt.load() > 1000 || g_mvNear.load() <= 0.f) return false;

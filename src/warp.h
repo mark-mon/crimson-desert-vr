@@ -14,6 +14,7 @@ void OnUpscalerInputs(ID3D12GraphicsCommandList* cl, const stereo_edge::Inputs& 
 // with. The engine presents one or more frames after rendering.
 void BeginPresent(int eye, uint32_t serial);  // serial: the UsedSample of this present (0 = pair by counting)
 void Hold(int eye);
+void DropCaptures();   // CDVR 1.4: a resize / mode switch: no capture taken before it is used
 // Rebuild the other eye from the drawn one (`source`, image srcColor = the game's image) and the other eye's held image
 // (histColor). eyeOffset: the other eye relative to the drawn one, in camera axes (game units). useRealDest (lab): the
 // other eye's own camera of this tick. Returns the rebuilt image (PIXEL_SHADER_RESOURCE, RGBA16F) or nullptr.

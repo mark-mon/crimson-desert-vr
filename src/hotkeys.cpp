@@ -50,9 +50,9 @@ void Flat() {   // F6: the flat virtual screen until pressed again (the VR mode 
     else { menu_options::SetVrMode(s_prev && s_prev != 4 ? s_prev : 2); LOG("hotkeys: flat screen released"); }
 }
 void Hud() { const bool h = !xr::HudHidden(); xr::SetHudHidden(h); LOG("hotkeys: HUD panel %s", h ? "hidden" : "shown"); }
-void CycleMode() {   // Native -> Mono -> Flat -> Native (1.3.5: no reconstruction)
+void CycleMode() {   // Native -> Fast -> Mono -> Flat -> Native (1.4: Fast Stereo Reconstruction)
     const int m = vr::g_config.vrMode;
-    menu_options::SetVrMode(m == 2 || m == 4 ? 1 : m == 1 ? 0 : 2);
+    menu_options::SetVrMode(m == 2 || m == 4 ? 3 : m == 3 ? 1 : m == 1 ? 0 : 2);
 }
 
 Hk g_hk[] = {
@@ -71,7 +71,8 @@ Hk g_hk[] = {
     { "hotkey_fp_rezoom", "First person: zoom in again", "Mod", "none | none", Fn, nullptr, [] { fp::Reassert(); },
       "Sends the zoom-in again (if the game zoomed the camera back out)." },
     // VR mode
-    { "hotkey_vr_mode", "Cycle VR mode", "VR mode", "F8 | none", Fn, nullptr, CycleMode, "Native -> Mono -> Flat." },
+    { "hotkey_vr_mode", "Cycle VR mode", "VR mode", "F8 | none", Fn, nullptr, CycleMode, "Native -> Fast -> Mono -> Flat." },
+    { "hotkey_mode_fast", "VR mode: Fast Stereo Reconstruction", "VR mode", "none | none", Fn, nullptr, [] { menu_options::SetVrMode(3); }, "" },
     { "hotkey_mode_recon", "VR mode: stereo reconstruction", "VR mode", "none | none", Fn, nullptr, [] { menu_options::SetVrMode(4); }, "" },
     { "hotkey_mode_native", "VR mode: native stereo", "VR mode", "none | none", Fn, nullptr, [] { menu_options::SetVrMode(2); }, "" },
     { "hotkey_mode_mono", "VR mode: mono (head-tracked)", "VR mode", "none | none", Fn, nullptr, [] { menu_options::SetVrMode(1); }, "" },

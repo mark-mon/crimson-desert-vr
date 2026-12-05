@@ -1921,7 +1921,7 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
     const int parityEye = ((stereo_render::CurrentPass() - lag) % nViews + nViews) % nViews;  // view rendered `lag` passes ago
     const int eye = fresh ? used.eye : parityEye;  // view index
     g_lastPresentEye = eye;
-    if (fresh && used.eye != parityEye) ++g_eyeMismatch;
+    if (fresh && used.eye != parityEye && !stereo_render::WarpActive()) ++g_eyeMismatch;   // (Fast: the eye comes from the camera sample only)
 
     // An OpenXR frame holds one game tick: left eye first, then right. Views without an open frame
     // are dropped. Frame warp: every present is a frame of its own (one eye drawn, the other held).
@@ -2320,6 +2320,7 @@ void OnSwapChainCreated(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
 }
 
 void OnResizeBuffers(IDXGISwapChain* sc) {
+    warp::DropCaptures();   // CDVR 1.4: captures hold the game's old depth / motion textures
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (sc == g_gameSwap) WaitGpuIdle();
 }

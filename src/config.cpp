@@ -29,8 +29,8 @@ static const char* kDefaultConfig =
     "# Flat   = the game on a virtual screen in front of you\n"
     "# Mono   = head-tracked: the game camera follows the headset and fills your view (same image in both eyes)\n"
     "# Native = full stereo: in gameplay each eye is rendered from its own position (about twice the GPU cost)\n"
-    "# Recon  = stereo reconstruction: ONE view drawn per frame, both eyes rebuilt from it and its depth (full frame\n"
-    "#          rate - about twice the fps of Native; small fringes beside close objects)\n"
+    "# Fast   = Fast Stereo Reconstruction: one eye drawn per frame, the other rebuilt from its picture and depth (about\n"
+    "#          twice the fps of Native; reflections, fog and particles can show slight depth errors; needs DLSS or FSR)\n"
     "# F8 cycles the modes, F9 recenters (Hotkeys tab).\n"
     "VRMode = Native\n"
     "# Head position moves the camera too (1) or rotation only (0)\n"
@@ -315,6 +315,7 @@ void LoadConfig() {
             c.stereoEdgeFix = l == "on" ? 1 : l == "test" ? 4 : l == "test2" ? 3 : l == "off" ? 0 : atoi(val.c_str());
         }
         else if (key == "warplab") c.warpLab = atoi(val.c_str());
+        else if (key == "devwarpoff") c.devWarpOff = atoi(val.c_str());
         else if (key == "motionrebuild") {
             const std::string l = Lower(val);
             c.motionRebuild = l == "wind" ? 4 : (l == "on" || l == "full") ? 3 : l == "basic" ? 2 : l == "off" ? 0 : std::clamp(atoi(val.c_str()), 0, 4);
@@ -393,9 +394,9 @@ void LoadConfig() {
             else if (m == "mono" || m == "1") c.vrMode = 1;
             else if (m == "native" || m == "2") c.vrMode = 2;
             else if (m == "recon" || m == "reconstruction" || m == "4") { c.vrMode = 2; LOG("config.txt:%d: VRMode Recon was removed; using Native", lineNo); }
-            else if (m == "devalteye") c.vrMode = 3;  // dev only: alternate eye crashes the game when switched to (user Nov 26)
+            else if (m == "fast" || m == "3" || m == "devalteye") c.vrMode = 3;  // CDVR 1.4: Fast Stereo Reconstruction
             else if (m == "devwarp" || m == "alteye" || m == "aer") { c.vrMode = 2; LOG("config.txt:%d: VRMode AltEye was removed (crashed the game); using Native", lineNo); }  // CDVR: alternate eye per frame  // frame warp: development only (ghosts moving characters, Nov 10)
-            else if (m == "warp" || m == "3") { c.vrMode = 2; LOG("config.txt:%d: VRMode Warp is not available in this release; using Native", lineNo); }
+            else if (m == "warp") { c.vrMode = 3; LOG("config.txt:%d: VRMode Warp is now Fast (Fast Stereo Reconstruction)", lineNo); }
             else LOG("config.txt:%d: VRMode '%s' unknown (Flat, Mono, Native); using Flat", lineNo, val.c_str());
         }
         else if (key == "positiontracking") c.positionTracking = ParseBool(val);
@@ -455,7 +456,7 @@ void LoadConfig() {
         "LoadAsiPlugins=%d ChainLoad=%zu VerboseLog=%d",
         g_config.enabled, g_config.screenDistance, g_config.screenWidth, g_config.screenVerticalOffset,
         g_config.recenterKey, g_config.loadAsiPlugins, g_config.chainLoad.size(), g_config.verboseLog);
-    static const char* kModes[] = {"Flat", "Mono", "Native", "AltEye", "Recon"};
+    static const char* kModes[] = {"Flat", "Mono", "Native", "Fast", "Recon"};
     LOG("Config: VROutput=%d VRMode=%s PositionTracking=%d WorldScale=%.2f PoseLatencyFrames=%d FovScale=%.2f",
         g_config.vrOutput, kModes[g_config.vrMode], g_config.positionTracking, g_config.worldScale, g_config.poseLatencyFrames,
         g_config.fovScale);

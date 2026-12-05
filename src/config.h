@@ -93,6 +93,7 @@ struct Config {
     // dev (frame warp, warp.cpp): in Native stereo, 1 = the right eye shows its rebuild from the left eye (with the
     // real right camera), to check the rebuild against what the game draws
     int warpLab = 0;
+    int devWarpOff = 0;   // dev bisect (alternate eye): 1 no capture at the upscaler, 2 no rebuild, 4 no motion rebuild / edge capture
     // dev (test PC, fixed headset): simulated head motion added to the tracked pose, so paths that only matter when
     // the head moves between frames get exercised. Amplitude in metres and degrees, period in seconds.
     float devHeadSwayM = 0, devHeadSwayDeg = 0, devHeadSwayPeriod = 4;

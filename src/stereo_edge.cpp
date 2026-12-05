@@ -447,7 +447,7 @@ bool InitCapture() {
 }
 }  // namespace
 
-bool Capture(ID3D12GraphicsCommandList* cl, const Inputs& in, ID3D12Resource* depthOut, ID3D12Resource* mvOut) {
+bool Capture(ID3D12GraphicsCommandList* cl, const Inputs& in, ID3D12Resource* depthOut, ID3D12Resource* mvOut, bool ownList) {
     if (!cl || !in.depth || !in.mv || !depthOut || !mvOut || in.w <= 0 || in.h <= 0) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_dev) {
@@ -490,13 +490,22 @@ bool Capture(ID3D12GraphicsCommandList* cl, const Inputs& in, ID3D12Resource* de
     pre[np++] = Tr(mvOut, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cl->ResourceBarrier(np, pre);
     ID3D12DescriptorHeap* heaps[] = {g_heap};
+    const int c[4] = {in.x, in.y, in.w, in.h};
+    if (ownList) {   // CDVR 1.4: the mod's own list (Fast Stereo Reconstruction, at the present): plain calls
+        cl->SetDescriptorHeaps(1, heaps);
+        cl->SetComputeRootSignature(g_capRs);
+        cl->SetPipelineState(g_capPso);
+        cl->SetComputeRoot32BitConstants(0, 4, c, 0);
+        cl->SetComputeRootDescriptorTable(1, gpu);
+        cl->Dispatch((in.w + 7) / 8, (in.h + 7) / 8, 1);
+    } else {
     Orig<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*)>(cl, 28)(cl, 1, heaps);
     Orig<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*)>(cl, 29)(cl, g_capRs);
     Orig<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*)>(cl, 25)(cl, g_capPso);
-    const int c[4] = {in.x, in.y, in.w, in.h};
     Orig<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT)>(cl, 35)(cl, 0, 4, c, 0);
     Orig<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE)>(cl, 31)(cl, 1, gpu);
     Orig<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT)>(cl, 14)(cl, (in.w + 7) / 8, (in.h + 7) / 8, 1);
+    }
     D3D12_RESOURCE_BARRIER post[4];
     UINT nq = 0;
     post[nq++] = Tr(depthOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
@@ -504,7 +513,7 @@ bool Capture(ID3D12GraphicsCommandList* cl, const Inputs& in, ID3D12Resource* de
     if (!(in.mvState & kRead)) post[nq++] = Tr(in.mv, (D3D12_RESOURCE_STATES)(in.mvState | kRead), in.mvState);
     if (!(in.depthState & kRead)) post[nq++] = Tr(in.depth, (D3D12_RESOURCE_STATES)(in.depthState | kRead), in.depthState);
     cl->ResourceBarrier(nq, post);
-    RestoreState(cl);
+    if (!ownList) RestoreState(cl);
     return true;
 }
 

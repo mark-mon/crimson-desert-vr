@@ -1,4 +1,5 @@
 #include "render_size.h"
+#include "fast_view.h"
 #include "recon_view.h"
 #include <atomic>
 #include "cam_prev.h"
@@ -307,6 +308,12 @@ Size DesiredInner() {
     }
     int w = (int)lroundf(2.f * tanH * ppt / 8.f) * 8;
     int h = (int)lroundf(2.f * tanV * ppt / 8.f) * 8;
+    if (c.vrMode == 3) {   // CDVR 1.4 Fast Stereo Reconstruction: the drawn view covers both eyes (fast_view.h)
+        float L = 0, R = 0, U = 0, D = 0;
+        FastUnionTangents(t, &L, &R, &U, &D);
+        w = (int)lroundf((L + R) * c.fovScale * ppt / 8.f) * 8;
+        h = (int)lroundf((U + D) * c.fovScale * ppt / 8.f) * 8;
+    } else
     if (c.vrMode == 2 && c.asymmetricEyes) {   // Native: each eye's own off-centre frustum - the headset's own size
         const float sx = std::max(t[0][2] + t[0][3], t[1][2] + t[1][3]) * c.fovScale;
         const float sy = std::max(t[0][0] + t[0][1], t[1][0] + t[1][1]) * c.fovScale;

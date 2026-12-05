@@ -307,7 +307,9 @@ float TryOther(uint key, float3 ray, int2 size, out float4 color) {
             if (SrcMoving(q, size)) moving = true;
         }
     }
-    bool preferOther = misc.w < 0.5 || (otherOk && (nearer || moving || (misc.w >= 2.5 && farther)));
+    // cdvr 1.4 (Stereo Recon v2 / AER-infill): order 4 = the eye drawn this tick wherever it sees the surface (current
+    // game moment, everything moving correct); the own image (a tick old) only for what the drawn eye cannot see.
+    bool preferOther = misc.w < 0.5 || misc.w >= 3.5 || (otherOk && (nearer || moving || (misc.w >= 2.5 && farther)));
     bool ok = true;
     float4 color;
     int src = 0;  // lab view: 1 drawn eye, 2 own image, 3 background stretch, 4 last resort

@@ -83,8 +83,9 @@ vrkit::menu::Placement g_place;  // where the menu panel appears (World / Head a
 std::string g_vrMode;            // "Flat" / "Mono" / "Native" / "Recon", mirrors g_config.vrMode
 
 // 1.3.5: stereo reconstruction removed from the release (a saved "Recon" opens as Native)
-const char* ModeName(int m) { return m == 4 || m == 3 || m == 2 ? "Native" : m == 1 ? "Mono" : "Flat"; }
-int ModeOf(const std::string& s) { return s == "Recon" || s == "Native" ? 2 : s == "Mono" ? 1 : 0; }
+// 1.4: Fast Stereo Reconstruction = VRMode 3 ("Fast")
+const char* ModeName(int m) { return m == 3 ? "Fast" : m == 4 || m == 2 ? "Native" : m == 1 ? "Mono" : "Flat"; }
+int ModeOf(const std::string& s) { return s == "Fast" ? 3 : s == "Recon" || s == "Native" ? 2 : s == "Mono" ? 1 : 0; }
 
 void ApplyMode() {
     const int m = ModeOf(g_vrMode);
@@ -110,17 +111,20 @@ void Register() {
     Options& o = Options::Get();
     if (!o.All().empty()) return;
     auto& c = vr::g_config;
-    g_vrMode = ModeName(c.vrMode == 3 ? 2 : c.vrMode);
+    g_vrMode = ModeName(c.vrMode);
     auto grp = [](vrkit::Option& op, const char* g) -> vrkit::Option& { op.group = g; return op; };
 
     // =================================================================== View
     {
-        auto& mode = o.AddChoice("View", "VRMode", "VR mode", &g_vrMode, {"Native", "Mono", "Flat"},
-                                 "Native: each eye rendered by the game from its own "
-                                 "camera, the game clock held for the right eye (two game frames per VR frame). Mono: head-tracked, "
-                                 "the same image in both eyes. Flat: the game on a screen. F8 cycles them.",
+        auto& mode = o.AddChoice("View", "VRMode", "VR mode", &g_vrMode, {"Native", "Fast", "Mono", "Flat"},
+                                 "Native: each eye rendered by the game from its own camera, the game clock held for the right eye "
+                                 "(two game frames per VR frame) - every pixel exact. Fast Stereo Reconstruction: one eye drawn per "
+                                 "game frame, the other rebuilt from its picture and depth (and its own last frame where the drawn eye "
+                                 "cannot see) - about twice Native's frame rate; reflections, fog and particles can show slight depth "
+                                 "errors. Needs DLSS or FSR on. Mono: head-tracked, the same image in both eyes. Flat: the game on a "
+                                 "screen. F8 cycles them.",
                                  [] { ApplyMode(); });
-        mode.choiceLabels = {"Native stereo (2 views)", "Mono (head-tracked)", "Flat screen"};
+        mode.choiceLabels = {"Native stereo (2 views)", "Fast Stereo Reconstruction", "Mono (head-tracked)", "Flat screen"};
         mode.group = "Stereo";
         grp(o.AddFloat("View", "WorldScale", "World scale", &c.worldScale, 0.1f, 10.f, 0.05f, 2,
                        "Metres of game world per metre of head movement and eye distance. Bigger = you feel smaller."), "Stereo");
@@ -479,7 +483,7 @@ void Register() {
 }  // namespace
 
 void SetVrMode(int m) {
-    if (m == 3) m = 2;
+    if (m == 4) m = 2;   // the old reconstruction
     g_vrMode = ModeName(m);
     ApplyMode();
 }

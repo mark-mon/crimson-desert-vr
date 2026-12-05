@@ -32,5 +32,5 @@ long Passes();
 void RestoreListState(ID3D12GraphicsCommandList* cl);
 // Frame warp: copies the rendered extent of the depth / motion vectors into depthOut (R32_FLOAT) / mvOut (R16G16_FLOAT),
 // both kept in NON_PIXEL_SHADER_RESOURCE; recorded into the game's command list.
-bool Capture(ID3D12GraphicsCommandList* cl, const Inputs& in, ID3D12Resource* depthOut, ID3D12Resource* mvOut);
+bool Capture(ID3D12GraphicsCommandList* cl, const Inputs& in, ID3D12Resource* depthOut, ID3D12Resource* mvOut, bool ownList = false);
 }

@@ -10,6 +10,7 @@
 // same game moment. One OpenXR frame spans the two presents (xr_screen NativePresent).
 // Dev trigger cdvr_vrmode.trigger: "0".."3" switches VRMode at run time.
 #include "stereo_render.h"
+#include "warp.h"
 #include "jittersync.h"
 
 #include <windows.h>
@@ -82,6 +83,8 @@ float g_heldDt[3] = {};
 bool g_heldDtPending = false;
 std::atomic<long> g_dtCarried{0}, g_dtNotCarried{0};
 
+std::atomic<int> g_fastPass{1};            // Fast Stereo Reconstruction: this frame's eye (frame timer)
+std::atomic<ULONGLONG> g_fastAt{0};
 void __fastcall Hk_FrameTime(void* game) {
     render_features::OnMainThreadFrame();  // Effects menu toggles (game main thread)
     qpcprobe::EndShift();
@@ -90,6 +93,14 @@ void __fastcall Hk_FrameTime(void* game) {
     if (!sync) {
         qpcprobe::SetGlobalShift(0);
         g_syncPass = 1;  // the first synchronized frame is a left eye
+        if (g_mode.load(std::memory_order_relaxed) == 4 && g_active.load(std::memory_order_relaxed)) {
+            // CDVR 1.4 Fast Stereo Reconstruction: one eye per game frame, the clock runs every frame. The eye is decided
+            // here, at the frame's start, so everything of the frame (camera node: EyeInNode, cutscene readers, first
+            // person) knows it before the main view is built (NextEye returns it then).
+            g_fastPass = g_fastPass.load(std::memory_order_relaxed) ^ 1;
+            g_eye = g_fastPass.load(std::memory_order_relaxed);
+            g_fastAt = GetTickCount64();
+        }
         o_FrameTime(game);
         return;
     }
@@ -355,15 +366,20 @@ int ViewCount() { return g_active.load(std::memory_order_relaxed) && g_mode.load
 int FrameEye() { return NativeActive() ? g_eye.load(std::memory_order_relaxed) : -1; }
 int PassIndex() { return 0; }
 int SyncPass() {
-    return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 2 ? g_syncPass.load(std::memory_order_relaxed) : -1;
+    if (!g_active.load(std::memory_order_relaxed)) return -1;
+    const int m = g_mode.load(std::memory_order_relaxed);
+    if (m == 2) return g_syncPass.load(std::memory_order_relaxed);
+    if (m == 4 && GetTickCount64() - g_fastAt.load(std::memory_order_relaxed) < 500) return g_fastPass.load(std::memory_order_relaxed);
+    return -1;
 }
 bool NativeActive() { const int m = g_mode.load(std::memory_order_relaxed); return g_active.load(std::memory_order_relaxed) && (m == 2 || m == 4); }
 bool ReconActive() { return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 5; }
 bool WarpActive() { return g_active.load(std::memory_order_relaxed) && g_mode.load(std::memory_order_relaxed) == 4; }  // AltEye: every present is its own frame
 void SetStereoMode(int vrMode) {
+    warp::DropCaptures();   // CDVR 1.4: no capture of the old mode is used by Fast Stereo Reconstruction
     g_mode = vrMode == 2 ? 2 : vrMode == 3 ? 4 : vrMode == 4 ? 5 : 0;
     const int m = g_mode.load();
-    LOG("STEREO: VRMode %d -> %s", vrMode, m == 2 ? "synchronized native stereo (clock held for the right eye)" : m == 4 ? "alternate eye per frame" :
+    LOG("STEREO: VRMode %d -> %s", vrMode, m == 2 ? "synchronized native stereo (clock held for the right eye)" : m == 4 ? "Fast Stereo Reconstruction (one eye drawn per frame, the other rebuilt from depth; the clock runs)" :
         m == 5 ? "stereo reconstruction (one centre view, both eyes rebuilt from depth)" : "stereo off");
 }
 void SetNativeMode(bool on) { SetStereoMode(on ? 2 : 0); }
@@ -383,6 +399,8 @@ int NextEye() {
     if (!g_active.load(std::memory_order_relaxed)) return -1;
     if (g_mode.load(std::memory_order_relaxed) == 5) return -1;  // reconstruction: one centre (mono) view per tick
     if (g_mode.load(std::memory_order_relaxed) == 2) return g_syncPass.load(std::memory_order_relaxed);
+    // Fast Stereo Reconstruction: the frame timer picked this frame's eye (fallback without that hook: alternate here)
+    if (GetTickCount64() - g_fastAt.load(std::memory_order_relaxed) < 500) return g_fastPass.load(std::memory_order_relaxed);
     const int e = g_eye.load(std::memory_order_relaxed) ^ 1;
     g_eye = e;
     return e;

@@ -110,6 +110,12 @@ struct Cap {
     uint32_t ord = 0;     // this eye's captures so far at this one
     bool valid = false;
     bool haveObj = false;  // g_obj holds this pass's object motion (mvfix)
+    // CDVR 1.4: in alternate eye the depth / motion copy is recorded at the present, on the mod's own list (the game's
+    // queue runs it after the frame): recording it on the game's list at the upscaler crashed the game (test 144 B / C)
+    stereo_edge::Inputs in{};
+    bool gpuPending = false;
+    ULONGLONG at = 0;   // when it was captured: a capture older than a few frames is not used (its resources may be gone
+                        // after a mode switch / resize - test 146 hung the game on the switch back to Fast)
 };
 // Camera-update serial of a capture: the k-th capture of an eye is its k-th render, which used the k-th camera update,
 // so serial = base + ord. The game thread may already have made the next update when a capture happens, so the
@@ -493,14 +499,18 @@ void DumpNow(int eye) {
 }
 
 void OnUpscalerInputs(ID3D12GraphicsCommandList* cl, const stereo_edge::Inputs& in, int eye) {
-    if (!Wanted() || eye < 0 || eye > 1 || !g_dev) return;
+    if (!Wanted() || eye < 0 || eye > 1 || !g_dev || (vr::g_config.devWarpOff & 1)) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!EnsureExtent((UINT)in.w, (UINT)in.h)) return;
     const int slot = (int)(g_capSeq[eye] % kCaps);
-    if (!stereo_edge::Capture(cl, in, g_depth[eye][slot], g_mv[eye][slot])) return;
+    const bool deferred = true;   // CDVR 1.4: always at the present on the mod's own list (on the game's list it crashed)
+    if (!deferred && !stereo_edge::Capture(cl, in, g_depth[eye][slot], g_mv[eye][slot])) return;
     Cap& cap = g_cap[eye][slot];
     cap.haveObj = false;
-    {   // the object part of this eye's rebuilt vectors (mvfix), when the rebuild ran for this pass
+    cap.in = in;
+    cap.gpuPending = deferred;
+    cap.at = GetTickCount64();
+    if (!deferred) {   // the object part of this eye's rebuilt vectors (mvfix), when the rebuild ran for this pass
         UINT ow = 0, oh = 0;
         ID3D12Resource* obj = mvfix::LastObject(eye, &ow, &oh);
         if (obj && g_obj[eye][slot] && ow == (UINT)in.w && oh == (UINT)in.h) {
@@ -515,6 +525,29 @@ void OnUpscalerInputs(ID3D12GraphicsCommandList* cl, const stereo_edge::Inputs& 
         }
     }
     cap.valid = CameraOfPass(eye, in, &cap.cam, &cap.prev) || CameraOf(eye, &cap.cam, &cap.prev);  // this pass's camera
+    if (!cap.valid && (stereo_render::WarpActive() || vr::g_config.warpLab)) {
+        // CDVR 1.4 Fast Stereo Reconstruction: the camera this eye was drawn with, as the mod set it (camhook). CD's GPU
+        // camera constants are not read (cam_prev is FF16's). The render thread works on the frame after the one the
+        // main thread is building, and the eyes alternate, so this eye's latest camera is the one of this render.
+        camhook::EyeCamera ec{};
+        if (camhook::LastEyeCamera(eye, &ec)) {
+            cap.cam = Eye{};
+            for (int i = 0; i < 3; ++i) {
+                cap.cam.right[i] = ec.right[i]; cap.cam.up[i] = ec.up[i]; cap.cam.back[i] = ec.back[i]; cap.cam.pos[i] = ec.pos[i];
+            }
+            memcpy(cap.cam.tan, ec.tan, sizeof(ec.tan));
+            cap.cam.nearZ = ec.nearZ;
+            cap.cam.valid = true;
+            cap.prev = cap.cam;
+            cap.valid = true;
+            static bool s_logged = false;
+            if (!s_logged) {
+                s_logged = true;
+                LOG("Fast stereo: drawn eye camera from the mod's view (eye %d, tan %.3f %.3f %.3f %.3f, near %.3f, depth %d x %d)", eye,
+                    ec.tan[0], ec.tan[1], ec.tan[2], ec.tan[3], ec.nearZ, in.w, in.h);
+            }
+        }
+    }
     if (!cap.valid && stereo_render::ReconActive()) {
         // CDVR 1.1: reconstruction needs only the drawn view's tangents and near plane - taken from the projection the
         // mod itself gives the main view (camhook), so it does not depend on the game's GPU camera buffer layout
@@ -547,10 +580,31 @@ void OnUpscalerInputs(ID3D12GraphicsCommandList* cl, const stereo_edge::Inputs& 
         LOG("Frame warp: first capture (eye %d, %d x %d at %d,%d, %.1f px per motion unit)", eye, in.w, in.h, in.x, in.y, in.pixPerMvX);
 }
 
+namespace {
+// CDVR 1.4: the deferred depth / motion copy of this eye's current capture, on the mod's own list (g_mutex held)
+void RecordPending(ID3D12GraphicsCommandList* l, int eye) {
+    Cap& c = g_cap[eye][Cur(eye)];
+    if (!c.gpuPending) return;
+    c.gpuPending = false;
+    if (GetTickCount64() - c.at > 250) {   // stale: the game's depth / motion textures of then may no longer exist
+        c.valid = false;
+        static long s_stale = 0;
+        if ((s_stale++ % 100) == 0) LOG("Fast stereo: eye %d capture too old (%llu ms) - not used (%ld)", eye, GetTickCount64() - c.at, s_stale);
+        return;
+    }
+    if (!stereo_edge::Capture(l, c.in, g_depth[eye][Cur(eye)], g_mv[eye][Cur(eye)], true)) {
+        c.valid = false;
+        static long s_fail = 0;
+        if ((s_fail++ % 600) == 0) LOG("Fast stereo: depth copy of eye %d failed (%ld)", eye, s_fail);
+    }
+}
+}  // namespace
+
 ID3D12Resource* Rebuild(int source, ID3D12Resource* srcColor, ID3D12Resource* histColor, bool haveHist, DXGI_FORMAT colorFmt,
                         const float eyeOffset[3], bool useRealDest) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_dev || !g_queue || source < 0 || source > 1 || !srcColor || !Pipelines() || !g_map || !CurCap(source).valid) return nullptr;
+    if (!g_dev || !g_queue || source < 0 || source > 1 || !srcColor || (vr::g_config.devWarpOff & 2) || !Pipelines() || !g_map || !CurCap(source).valid) return nullptr;
+    if (GetTickCount64() - CurCap(source).at > 250) return nullptr;   // no fresh capture (mode switch, menus)
     const int dest = source ^ 1;
     if (g_dumpState == 2 && g_fence->GetCompletedValue() >= g_dumpFence) {
         DumpWrite();
@@ -599,6 +653,11 @@ ID3D12Resource* Rebuild(int source, ID3D12Resource* srcColor, ID3D12Resource* hi
     g_list->Reset(g_alloc[f], nullptr);
     ID3D12GraphicsCommandList* l = g_list;
     const auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    RecordPending(l, source);
+    if (!CurCap(source).valid) {   // the copy failed: nothing to rebuild from
+        l->Close();
+        return nullptr;
+    }
 
     RebuildConstants c{};
     PutEye(c.dRight, c.dUp, c.dBack, c.dPos, c.dTan, dst);
@@ -784,9 +843,17 @@ void BeginPresent(int eye, uint32_t serial) {
     }
 }
 
+void DropCaptures() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto& e : g_cap)
+        for (auto& c : e) { c.valid = false; c.gpuPending = false; }
+    g_heldValid[0] = g_heldValid[1] = false;   // the eyes' own last frames are from before it too
+}
+
 void Hold(int eye) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_dev || eye < 0 || eye > 1 || !Pipelines() || !g_map || !CurCap(eye).valid) return;
+    if (GetTickCount64() - CurCap(eye).at > 250) return;
     const Eye cam = CurCap(eye).cam, prev = CurCap(eye).prev;
     memcpy(g_heldMvUv[eye], CurCap(eye).mvUv, sizeof(g_heldMvUv[eye]));
     const int f = g_frame;
@@ -797,6 +864,7 @@ void Hold(int eye) {
     }
     g_alloc[f]->Reset();
     g_list->Reset(g_alloc[f], nullptr);
+    RecordPending(g_list, eye);
     const auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     auto copy = [&](ID3D12Resource* dst, ID3D12Resource* src) {
         Barrier(g_list, src, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
