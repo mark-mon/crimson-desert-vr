@@ -505,7 +505,7 @@ bool Init(ID3D12Device* dev, int framesInFlight) {
     s.statusLine = [] {
         char b[320];
         const int m = vr::g_config.vrMode;
-        const char* mode = m == 4 ? (stereo_render::ReconActive() ? "RECON 3D" : "RECON (MENU)") : m == 2 ? "NATIVE 3D" : m == 1 ? "MONO" : "FLAT";
+        const char* mode = m == 4 ? (stereo_render::ReconActive() ? "RECON 3D" : "RECON (MENU)") : m == 3 ? (stereo_render::WarpActive() ? "FAST 3D" : "FAST (MENU)") : m == 2 ? "NATIVE 3D" : m == 1 ? "MONO" : "FLAT";
         snprintf(b, sizeof(b), "CDVR %s   %s   %u FPS   %s   %s   HEAD AIM %s", CDVR_VERSION, mode, xr::VrFramesPerSecond(),
                  render_size::Status(), fp::Status(), aim::Status());
         return std::string(b);

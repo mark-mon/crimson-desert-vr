@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0
+
+- **New VR mode: Fast Stereo Reconstruction** (`VRMode = Fast`; panel View tab; F8 cycles Native -> Fast -> Mono ->
+  Flat). The game draws ONE eye per frame, alternating, with the game clock running every frame; the other eye is
+  rebuilt in the same frame from that picture and the depth buffer, and only what the drawn eye cannot see (behind
+  close objects) comes from that eye's own last real frame. Both eyes get a new picture every game frame: on the test
+  PC about 95 headset fps against about 55 in Native at the same spot. Each drawn eye covers what both eyes see (the two
+  eye frusta together, 3 % wider), so the rebuilt eye has picture out to its own outer edge. Trade-off: things whose depth
+  is not in the depth buffer (reflections, water, fog, particles, see-through edges) can sit at a slightly wrong depth.
+  Needs DLSS or FSR on in the game (the depth comes from the upscaler); without it the log says so.
+  Method after the "Stereo Recon v2" (AER-infill) write-up: the drawn eye first, the eye's own last frame only in the
+  gaps (measured against the real eye while turning: 28.3 dB against 24.7 dB with the old own-frame-first order).
+
 ## 1.3.7
 
 - **Fixed: thin dark horizontal lines in the image (seen with DLSS Quality at some resolutions).** Both eyes of a

@@ -2027,6 +2027,17 @@ void NativePresent(ID3D12Resource* bb, uint32_t eyeW, uint32_t eyeH) {
                                                                  TypedFormat(g_interFmt), camOff, false)
                                                  : nullptr;
             warp::Hold(eye);
+            {   // CDVR 1.4: Fast Stereo Reconstruction needs the upscaler's depth (DLSS / FSR on in the game)
+                static ULONGLONG s_firstMiss = 0;
+                static bool s_warned = false;
+                if (rebuilt) s_firstMiss = 0;
+                else if (!s_firstMiss) s_firstMiss = GetTickCount64();
+                else if (!s_warned && GetTickCount64() - s_firstMiss > 5000) {
+                    s_warned = true;
+                    LOG("Fast stereo: no depth from DLSS / FSR for 5 s - the other eye shows its last image. Turn on DLSS or FSR in "
+                        "the game's graphics settings (Fast Stereo Reconstruction rebuilds the other eye from the upscaler's depth).");
+                }
+            }
             if (rebuilt) {
                 SetRebuiltSrv(rebuilt);
                 RecordAndSubmit(nullptr, nf.idx, (uint32_t)other, -1, 2);

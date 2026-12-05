@@ -38,6 +38,9 @@ Version **1.3.5**.
 
 - **Native stereo**: two game frames per VR frame. The game clock is held for the right eye, so cloth, wind, particles
   and animation sit at the same moment in both eyes.
+- **Fast Stereo Reconstruction** (VR mode "Fast", 1.4): one eye drawn per game frame, the other rebuilt from that
+  picture and its depth (and its own last frame behind close objects) - about twice Native's frame rate, with slight
+  depth errors possible on reflections, fog and particles. Needs DLSS or FSR.
 - **Clean DLSS in stereo**: a separate DLSS history, previous camera and motion vectors for each eye, and the same
   jitter in both eyes. Removes the halo around characters and the one-eye noise.
 - **Foveated DLSS**: DLSS on the centre of each eye only, with a light TAA on the periphery. Big performance gain.
@@ -92,7 +95,7 @@ Defaults - change or add any of them on the VR panel's **Hotkeys** tab.
 | VR panel | Insert, or hold L3 + R3 |
 | Recenter | F9 |
 | First person on / off | End |
-| Cycle VR mode (Native, Mono, Flat) | F8 |
+| Cycle VR mode (Native, Fast, Mono, Flat) | F8 |
 | HUD panel on / off | F7 |
 | Flat screen on / off | F6 |
 | Screenshot (PNG) | Delete |
@@ -108,7 +111,7 @@ Everything is in the in-headset menu and in `cdvr_config.txt`. The main ones:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| VR mode | Native | Flat (virtual screen), Mono (head-tracked, same image in both eyes), Native (two game views) |
+| VR mode | Native | Flat (virtual screen), Mono (head-tracked, same image in both eyes), Native (two game views), Fast Stereo Reconstruction (one eye drawn per frame, the other rebuilt from depth: about twice the frame rate; needs DLSS or FSR) |
 | First person | Off | The camera in the character's head (End) |
 | First person eye Z (forward) | 0.35 m | How far forward of the face bone your eyes sit in first person (FpEyeForward) |
 | Camera X / Y / Z | 0 | Third-person camera offsets (metres) |

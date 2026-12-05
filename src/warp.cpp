@@ -136,7 +136,7 @@ std::atomic<int> g_mvSign{-1};  // FF16 motion vectors point away from the previ
 std::atomic<int> g_view{0};
 std::atomic<int> g_prevMode{0};
 std::atomic<bool> g_pairBySerial{false};
-std::atomic<int> g_order{3};  // source order (Rebuild); 3 catches moving things by depth alone (no motion vectors)
+std::atomic<int> g_order{4};  // source order (Rebuild): CDVR 1.4 4 = the drawn eye first, the own image only for what it cannot see (Stereo Recon v2; test 148: turning PSNR 28.3 vs 24.7 dB with 3)
 bool g_selfCheck = false;  // lab views 5 / 6 (under g_mutex)
 
 

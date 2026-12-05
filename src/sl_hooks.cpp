@@ -677,7 +677,7 @@ void FoveatedDlssEye() {
         // CDVR 1.3.1: with the asymmetric eye frustum (Native) the eye's optical centre is off the image centre
         float cx = 0.5f, cy = 0.5f;
         const vrs::HeadSample h = vrs::LatestHead();
-        if (h.valid && stereo_render::NativeActive() && vr::g_config.asymmetricEyes) {
+        if (h.valid && stereo_render::NativeActive() && vr::g_config.asymmetricEyes && !stereo_render::WarpActive()) {   // (Fast: union view, about centred)
             const float L = h.eyeTan[eye][2], R = h.eyeTan[eye][3], U = h.eyeTan[eye][0], D = h.eyeTan[eye][1];
             if (L + R > 0.1f && U + D > 0.1f) cx = L / (L + R), cy = U / (U + D);
         }
